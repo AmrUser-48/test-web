@@ -16,8 +16,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 360
     env:
-      TAILSCALE_AUTHKEY: \${{ secrets.TAILSCALE_AUTHKEY }}
-      VNC_PASSWORD: \${{ secrets.VNC_PASSWORD }}
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
 
     steps:
       - name: Validate secrets and record the six-hour deadline
@@ -39,8 +39,8 @@ jobs:
       - name: Connect Windows Server to private Tailscale network
         uses: tailscale/github-action@v4
         with:
-          authkey: \${{ secrets.TAILSCALE_AUTHKEY }}
-          hostname: github-winserver-\${{ github.run_id }}
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: github-winserver-${{ github.run_id }}
 
       - name: Install and configure TightVNC Server
         shell: pwsh
@@ -92,14 +92,17 @@ jobs:
           Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
           New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5900 -LocalAddress $tailscaleIp -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
 
-          $localUser = Get-LocalUser -Name 'runneradmin' -ErrorAction SilentlyContinue
-          if ($localUser) {
+          $loginPasswordConfigured = $false
+          try {
+            $localUser = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
             $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
             Set-LocalUser -Name 'runneradmin' -Password $securePassword
-            Write-Host 'Windows account runneradmin password was set from VNC_PASSWORD.'
-          } else {
-            Write-Warning 'Local account runneradmin was not found; VNC authentication is still configured.'
+            $loginPasswordConfigured = $true
+            Write-Host 'Windows account runneradmin password was set.'
+          } catch {
+            Write-Warning "Could not set runneradmin password; keeping the current desktop session. $($_.Exception.Message)"
           }
+          "WINDOWS_LOGIN_PASSWORD_CONFIGURED=$($loginPasswordConfigured.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           $computer = Get-CimInstance -ClassName Win32_ComputerSystem
           Write-Host "Operating system: $((Get-CimInstance Win32_OperatingSystem).Caption)"
@@ -155,12 +158,17 @@ jobs:
             if ($client) { $client.Dispose() }
           }
 
+          $loginNote = if ($env:WINDOWS_LOGIN_PASSWORD_CONFIGURED -eq 'true') {
+            '- Windows login: runneradmin; password: repository secret VNC_PASSWORD.'
+          } else {
+            '- The current signed-in desktop session is preserved; runneradmin password reset was unavailable.'
+          }
           @(
             '## Windows Server 2022 desktop is ready'
             ''
             "- Connect with TigerVNC Viewer to: $ip::5900"
             '- VNC password: first 8 characters of repository secret VNC_PASSWORD.'
-            '- Windows login: runneradmin; password: repository secret VNC_PASSWORD.'
+            $loginNote
             '- Network access is restricted to the private Tailscale IPv4 range.'
             '- This is the native GitHub-hosted Windows Server 2022 desktop, not a nested VM.'
             '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
