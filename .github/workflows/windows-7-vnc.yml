@@ -2,13 +2,6 @@ name: Temporary Windows 7 VM (VNC over Tailscale)
 
 on:
   workflow_dispatch:
-    inputs:
-      session_minutes:
-        description: How long to keep the Windows 7 VM online
-        required: true
-        type: choice
-        options: ["30", "60", "180", "300", "350"]
-        default: "60"
 
 permissions:
   contents: read
@@ -27,7 +20,6 @@ jobs:
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
       WINDOWS7_ISO_URL: ${{ secrets.WINDOWS7_ISO_URL }}
       WINDOWS7_ISO_SHA256: ${{ secrets.WINDOWS7_ISO_SHA256 }}
-      SESSION_MINUTES: ${{ inputs.session_minutes || '60' }}
 
     steps:
       - name: Validate required secrets
@@ -186,13 +178,13 @@ jobs:
             echo "- First boot opens Windows Setup from the supplied ISO. Install Windows to the 64 GiB disk."
             echo "- Guest network uses QEMU NAT for outbound access. Only the VNC port is exposed on the private Tailscale IP."
             echo "- VM disk is deleted when this workflow ends."
-            echo "- Session duration: $SESSION_MINUTES minutes. Cancel the workflow to stop sooner."
+            echo "- The VM stays online for the remainder of the full 6-hour GitHub Actions job window. Setup and ISO download time count toward that limit."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "PASS: Windows 7 VM started; private VNC is listening on $TAILSCALE_IP:5900."
 
       - name: Keep Windows 7 VM available
         shell: bash
-        run: sleep "$((SESSION_MINUTES * 60))"
+        run: sleep 21600
 
       - name: Stop VM and remove temporary disk
         if: always()
