@@ -50,12 +50,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-
-          # Use the Kyiv Windows time-zone identifier.
           Set-TimeZone -Id 'FLE Standard Time'
           Write-Host "Time zone: $((Get-TimeZone).Id)"
 
-          # Disable transparency and visual effects for the current desktop user.
           $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
           New-Item -Path $personalize -Force | Out-Null
           Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
@@ -72,7 +69,6 @@ jobs:
           Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
           Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
 
-          # Set English (US) and Ukrainian language profiles with their keyboard layouts.
           $languages = New-WinUserLanguageList -Language 'en-US'
           $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
           $languages.Add($ukrainian[0])
@@ -87,7 +83,6 @@ jobs:
           Get-WinUserLanguageList | ForEach-Object {
             Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
           }
-
           Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
           Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
@@ -96,9 +91,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Join-Path $env:RUNNER_TEMP 'processhacker-2.39-setup.exe'
-          $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe/download'
+          # Pin the SourceForge mirror that publishes the expected SHA-256.
+          $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe/download?use_mirror=netassist'
 
-          Write-Host 'Downloading Process Hacker 2.39 from SourceForge...'
+          Write-Host 'Downloading Process Hacker 2.39 from the pinned SourceForge mirror...'
           Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
           if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 100000) {
             throw 'Process Hacker installer download is missing or unexpectedly small.'
@@ -106,7 +102,8 @@ jobs:
           $expectedHash = '28042dd4a92a0033b8f1d419b9e989c5b8e32d1d2d881f5c8251d58ce35b9063'
           $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualHash -ne $expectedHash) {
-            throw "Process Hacker installer SHA-256 mismatch: $actualHash"
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            throw "Process Hacker installer SHA-256 mismatch. Expected: $expectedHash; actual: $actualHash; signature status: $($signature.Status); signer: $($signature.SignerCertificate.Subject)"
           }
 
           $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
@@ -114,7 +111,7 @@ jobs:
             throw "Process Hacker installation failed with exit code $($install.ExitCode)."
           }
 
-          $exe = Join-Path $env:ProgramFiles 'Process Hacker 2\\ProcessHacker.exe'
+          $exe = Join-Path $env:ProgramFiles 'Process Hacker 2\ProcessHacker.exe'
           if (-not (Test-Path $exe)) {
             $exe = Get-ChildItem -Path $env:ProgramFiles -Filter 'ProcessHacker.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
           }
@@ -138,7 +135,6 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-
           $tailscale = Get-Command tailscale -ErrorAction Stop
           $tailscaleIp = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
           if ($tailscaleIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
@@ -149,7 +145,6 @@ jobs:
           $vncPassword = $env:VNC_PASSWORD.Substring(0, 8)
           $installer = Join-Path $env:RUNNER_TEMP 'tightvnc-2.8.90-x64.msi'
           $downloadUrl = 'https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-gpl-setup-64bit.msi'
-
           Write-Host 'Downloading official TightVNC 2.8.90 installer...'
           Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
 
@@ -186,7 +181,7 @@ jobs:
 
           $loginPasswordConfigured = $false
           try {
-            $localUser = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
+            Get-LocalUser -Name 'runneradmin' -ErrorAction Stop | Out-Null
             $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
             Set-LocalUser -Name 'runneradmin' -Password $securePassword
             $loginPasswordConfigured = $true
@@ -228,7 +223,6 @@ jobs:
 
             $version = [Text.Encoding]::ASCII.GetBytes('RFB 003.008' + [char]10)
             $stream.Write($version, 0, $version.Length)
-
             $securityCount = $stream.ReadByte()
             if ($securityCount -le 0) {
               throw 'VNC did not offer any security type.'
@@ -243,7 +237,6 @@ jobs:
             if (-not ($securityTypes -contains [byte]2)) {
               throw "VNC did not offer password authentication. Offered: $($securityTypes -join ',')"
             }
-
             Write-Host "PASS: RFB greeting and VNC password authentication available at $ip port 5900."
           }
           finally {
