@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: pwsh
+
 concurrency:
   group: temporary-windows-server-vnc
   cancel-in-progress: true
@@ -41,6 +45,63 @@ jobs:
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: github-winserver-${{ github.run_id }}
+
+      - name: Verify PowerShell 7 runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -lt 7) {
+            throw "Expected PowerShell 7+, got $($PSVersionTable.PSVersion)."
+          }
+          $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+          Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
+          Write-Host "PowerShell executable: $pwsh"
+          Write-Host "Edition: $($PSVersionTable.PSEdition)"
+
+      - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Use the Kyiv Windows time-zone identifier.
+          Set-TimeZone -Id 'FLE Standard Time'
+          Write-Host "Time zone: $((Get-TimeZone).Id)"
+
+          # Disable transparency and visual effects for the current desktop user.
+          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $personalize -Force | Out-Null
+          Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 1
+          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 1
+
+          $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $visualEffects -Force | Out-Null
+          Set-ItemProperty -Path $visualEffects -Name VisualFXSetting -Type DWord -Value 2
+
+          $desktop = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty -Path $desktop -Name UserPreferencesMask -Type Binary -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
+          Set-ItemProperty -Path $desktop -Name DragFullWindows -Value '0'
+          Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
+          Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
+
+          # Set English (US) and Ukrainian language profiles with their keyboard layouts.
+          $languages = New-WinUserLanguageList -Language 'en-US'
+          $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
+          $languages.Add($ukrainian[0])
+          $languages[0].InputMethodTips.Clear()
+          $languages[0].InputMethodTips.Add('0409:00000409')
+          $languages[1].InputMethodTips.Clear()
+          $languages[1].InputMethodTips.Add('0422:00020422')
+          Set-WinUserLanguageList -LanguageList $languages -Force
+          Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
+
+          Write-Host 'Configured input languages:'
+          Get-WinUserLanguageList | ForEach-Object {
+            Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
+          }
+
+          Write-Host 'Transparency disabled; visual effects set for best performance.'
+          Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
       - name: Install and configure TightVNC Server
         shell: pwsh
