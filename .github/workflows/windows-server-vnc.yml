@@ -8,7 +8,7 @@ permissions:
 
 defaults:
   run:
-    shell: pwsh
+    shell: powershell
 
 concurrency:
   group: temporary-windows-server-vnc
@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Validate secrets and record the six-hour deadline
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
@@ -46,20 +46,8 @@ jobs:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: github-winserver-${{ github.run_id }}
 
-      - name: Verify PowerShell 7 runtime
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($PSVersionTable.PSVersion.Major -lt 7) {
-            throw "Expected PowerShell 7+, got $($PSVersionTable.PSVersion)."
-          }
-          $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
-          Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
-          Write-Host "PowerShell executable: $pwsh"
-          Write-Host "Edition: $($PSVersionTable.PSEdition)"
-
       - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -71,8 +59,8 @@ jobs:
           $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
           New-Item -Path $personalize -Force | Out-Null
           Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
-          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 1
-          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 1
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 0
 
           $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
           New-Item -Path $visualEffects -Force | Out-Null
@@ -100,11 +88,48 @@ jobs:
             Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
           }
 
-          Write-Host 'Transparency disabled; visual effects set for best performance.'
+          Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
           Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
+      - name: Install Process Hacker and add it to desktop startup
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'processhacker-2.39-setup.exe'
+          $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe/download'
+
+          Write-Host 'Downloading Process Hacker 2.39 from SourceForge...'
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
+          if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 100000) {
+            throw 'Process Hacker installer download is missing or unexpectedly small.'
+          }
+
+          $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "Process Hacker installation failed with exit code $($install.ExitCode)."
+          }
+
+          $exe = Join-Path $env:ProgramFiles 'Process Hacker 2\\ProcessHacker.exe'
+          if (-not (Test-Path $exe)) {
+            $exe = Get-ChildItem -Path $env:ProgramFiles -Filter 'ProcessHacker.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $exe -or -not (Test-Path $exe)) {
+            throw 'Process Hacker executable was not found after installation.'
+          }
+
+          $startup = [Environment]::GetFolderPath('Startup')
+          $shortcutPath = Join-Path $startup 'Process Hacker.lnk'
+          $shell = New-Object -ComObject WScript.Shell
+          $shortcut = $shell.CreateShortcut($shortcutPath)
+          $shortcut.TargetPath = $exe
+          $shortcut.WorkingDirectory = Split-Path -Parent $exe
+          $shortcut.Save()
+
+          Write-Host "Installed Process Hacker: $exe"
+          Write-Host "Startup shortcut: $shortcutPath"
+
       - name: Install and configure TightVNC Server
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -172,7 +197,7 @@ jobs:
           Write-Host "TightVNC service: $((Get-Service tvnserver).Status)"
 
       - name: Verify private VNC endpoint and password authentication
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $ip = $env:TAILSCALE_IP
@@ -236,7 +261,7 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Keep Windows Server desktop available for the full job window
-        shell: pwsh
+        shell: powershell
         run: |
           $deadline = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START_UNIX).AddHours(6)
           while ([DateTimeOffset]::UtcNow -lt $deadline) {
@@ -246,7 +271,7 @@ jobs:
 
       - name: Stop VNC service and remove firewall rule
         if: always()
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
           Stop-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
