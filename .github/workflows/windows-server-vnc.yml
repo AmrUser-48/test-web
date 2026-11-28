@@ -91,13 +91,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Join-Path $env:RUNNER_TEMP 'processhacker-2.39-setup.exe'
-          # Pin the SourceForge mirror that publishes the expected SHA-256.
-          $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe/download?use_mirror=netassist'
+          # Let SourceForge select an available mirror; do not pin the unreliable netassist mirror.
+          $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe'
 
-          Write-Host 'Downloading Process Hacker 2.39 from the pinned SourceForge mirror...'
+          Write-Host 'Downloading Process Hacker 2.39 from SourceForge...'
           Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
-          if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 100000) {
-            throw 'Process Hacker installer download is missing or unexpectedly small.'
+          $expectedSize = 2267848
+          if (-not (Test-Path $installer)) {
+            throw 'Process Hacker installer download is missing.'
+          }
+          $actualSize = (Get-Item $installer).Length
+          if ($actualSize -ne $expectedSize) {
+            throw "Unexpected Process Hacker installer size. Expected: $expectedSize bytes; actual: $actualSize bytes."
           }
           $expectedHash = '28042dd4a92a0033b8f1d419b9e989c5b8e32d1d2d881f5c8251d58ce35b9063'
           $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
