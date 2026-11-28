@@ -103,6 +103,11 @@ jobs:
           if (-not (Test-Path $installer) -or (Get-Item $installer).Length -lt 100000) {
             throw 'Process Hacker installer download is missing or unexpectedly small.'
           }
+          $expectedHash = '28042dd4a92a0033b8f1d419b9e989c5b8e32d1d2d881f5c8251d58ce35b9063'
+          $actualHash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Process Hacker installer SHA-256 mismatch: $actualHash"
+          }
 
           $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
           if ($install.ExitCode -ne 0) {
@@ -124,6 +129,7 @@ jobs:
           $shortcut.TargetPath = $exe
           $shortcut.WorkingDirectory = Split-Path -Parent $exe
           $shortcut.Save()
+          Start-Process -FilePath $exe
 
           Write-Host "Installed Process Hacker: $exe"
           Write-Host "Startup shortcut: $shortcutPath"
