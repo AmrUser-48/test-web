@@ -136,6 +136,134 @@ jobs:
           Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
           Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
+      - name: Install and configure TightVNC Server
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tailscale = Get-Command tailscale -ErrorAction Stop
+          $tailscaleIp = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
+          if ($tailscaleIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+            throw "Tailscale did not return a valid IPv4 address: $tailscaleIp"
+          }
+          "TAILSCALE_IP=$tailscaleIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $vncPassword = $env:VNC_PASSWORD.Substring(0, 8)
+          $installer = Join-Path $env:RUNNER_TEMP 'tightvnc-2.8.90-x64.msi'
+          $downloadUrl = 'https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-gpl-setup-64bit.msi'
+          Write-Host 'Downloading official TightVNC 2.8.90 installer...'
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
+
+          $msiArguments = '/i "' + $installer + '" /quiet /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_ADD_FIREWALL_EXCEPTION=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_PASSWORD=1 VALUE_OF_PASSWORD="' + $vncPassword + '"'
+          $install = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArguments -Wait -PassThru -NoNewWindow
+          if ($install.ExitCode -notin @(0, 3010)) {
+            throw "TightVNC MSI installation failed with exit code $($install.ExitCode)."
+          }
+
+          $serverExe = Join-Path $env:ProgramFiles 'TightVNC\tvnserver.exe'
+          if (-not (Test-Path $serverExe)) {
+            throw 'TightVNC server executable was not installed.'
+          }
+
+          $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
+          if (-not $service) {
+            & $serverExe -install -silent
+            Start-Sleep -Seconds 2
+            $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
+          }
+          if (-not $service) {
+            throw 'TightVNC service registration failed.'
+          }
+
+          Set-Service -Name 'tvnserver' -StartupType Automatic
+          if ((Get-Service -Name 'tvnserver').Status -ne 'Running') {
+            Start-Service -Name 'tvnserver'
+          }
+          (Get-Service -Name 'tvnserver').WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
+
+          $ruleName = 'GitHub runner TightVNC over Tailscale'
+          Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5900 -LocalAddress $tailscaleIp -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $loginPasswordConfigured = $false
+          try {
+            Get-LocalUser -Name 'runneradmin' -ErrorAction Stop | Out-Null
+            $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
+            Set-LocalUser -Name 'runneradmin' -Password $securePassword
+            $loginPasswordConfigured = $true
+            Write-Host 'Windows account runneradmin password was set.'
+          } catch {
+            Write-Warning "Could not set runneradmin password; keeping the current desktop session. $($_.Exception.Message)"
+          }
+          "WINDOWS_LOGIN_PASSWORD_CONFIGURED=$($loginPasswordConfigured.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $computer = Get-CimInstance -ClassName Win32_ComputerSystem
+          Write-Host "Operating system: $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          Write-Host "Interactive user: $($computer.UserName)"
+          Write-Host "Tailscale IPv4: $tailscaleIp"
+          Write-Host "TightVNC service: $((Get-Service tvnserver).Status)"
+
+      - name: Verify private VNC endpoint and password authentication
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ip = $env:TAILSCALE_IP
+          $client = [System.Net.Sockets.TcpClient]::new()
+          try {
+            $client.Connect($ip, 5900)
+            $stream = $client.GetStream()
+            $stream.ReadTimeout = 8000
+            $stream.WriteTimeout = 8000
+
+            $greetingBytes = New-Object byte[] 12
+            $offset = 0
+            while ($offset -lt $greetingBytes.Length) {
+              $count = $stream.Read($greetingBytes, $offset, $greetingBytes.Length - $offset)
+              if ($count -le 0) { throw 'VNC closed before sending its RFB greeting.' }
+              $offset += $count
+            }
+            $greeting = [Text.Encoding]::ASCII.GetString($greetingBytes)
+            if (-not $greeting.StartsWith('RFB ')) {
+              throw "Unexpected VNC greeting: $greeting"
+            }
+
+            $version = [Text.Encoding]::ASCII.GetBytes('RFB 003.008' + [char]10)
+            $stream.Write($version, 0, $version.Length)
+            $securityCount = $stream.ReadByte()
+            if ($securityCount -le 0) {
+              throw 'VNC did not offer any security type.'
+            }
+            $securityTypes = New-Object byte[] $securityCount
+            $offset = 0
+            while ($offset -lt $securityTypes.Length) {
+              $count = $stream.Read($securityTypes, $offset, $securityTypes.Length - $offset)
+              if ($count -le 0) { throw 'VNC closed during security negotiation.' }
+              $offset += $count
+            }
+            if (-not ($securityTypes -contains [byte]2)) {
+              throw "VNC did not offer password authentication. Offered: $($securityTypes -join ',')"
+            }
+            Write-Host "PASS: RFB greeting and VNC password authentication available at $ip port 5900."
+          }
+          finally {
+            if ($client) { $client.Dispose() }
+          }
+
+          $loginNote = if ($env:WINDOWS_LOGIN_PASSWORD_CONFIGURED -eq 'true') {
+            '- Windows login: runneradmin; password: repository secret VNC_PASSWORD.'
+          } else {
+            '- The current signed-in desktop session is preserved; runneradmin password reset was unavailable.'
+          }
+          @(
+            '## Windows Server 2022 desktop is ready'
+            ''
+            "- Connect with TigerVNC Viewer to: $ip::5900"
+            '- VNC password: first 8 characters of repository secret VNC_PASSWORD.'
+            $loginNote
+            '- Network access is restricted to the private Tailscale IPv4 range.'
+            '- This is the native GitHub-hosted Windows Server 2022 desktop, not a nested VM.'
+            '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Apply hc1 theme to the desktop
         shell: powershell
         run: |
@@ -267,134 +395,6 @@ jobs:
           }
           Write-Host 'Continuing with the required TightVNC setup.'
           
-      - name: Install and configure TightVNC Server
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tailscale = Get-Command tailscale -ErrorAction Stop
-          $tailscaleIp = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
-          if ($tailscaleIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
-            throw "Tailscale did not return a valid IPv4 address: $tailscaleIp"
-          }
-          "TAILSCALE_IP=$tailscaleIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          $vncPassword = $env:VNC_PASSWORD.Substring(0, 8)
-          $installer = Join-Path $env:RUNNER_TEMP 'tightvnc-2.8.90-x64.msi'
-          $downloadUrl = 'https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-gpl-setup-64bit.msi'
-          Write-Host 'Downloading official TightVNC 2.8.90 installer...'
-          Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
-
-          $msiArguments = '/i "' + $installer + '" /quiet /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_ADD_FIREWALL_EXCEPTION=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_PASSWORD=1 VALUE_OF_PASSWORD="' + $vncPassword + '"'
-          $install = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArguments -Wait -PassThru -NoNewWindow
-          if ($install.ExitCode -notin @(0, 3010)) {
-            throw "TightVNC MSI installation failed with exit code $($install.ExitCode)."
-          }
-
-          $serverExe = Join-Path $env:ProgramFiles 'TightVNC\tvnserver.exe'
-          if (-not (Test-Path $serverExe)) {
-            throw 'TightVNC server executable was not installed.'
-          }
-
-          $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
-          if (-not $service) {
-            & $serverExe -install -silent
-            Start-Sleep -Seconds 2
-            $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
-          }
-          if (-not $service) {
-            throw 'TightVNC service registration failed.'
-          }
-
-          Set-Service -Name 'tvnserver' -StartupType Automatic
-          if ((Get-Service -Name 'tvnserver').Status -ne 'Running') {
-            Start-Service -Name 'tvnserver'
-          }
-          (Get-Service -Name 'tvnserver').WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
-
-          $ruleName = 'GitHub runner TightVNC over Tailscale'
-          Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-          New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5900 -LocalAddress $tailscaleIp -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
-
-          $loginPasswordConfigured = $false
-          try {
-            Get-LocalUser -Name 'runneradmin' -ErrorAction Stop | Out-Null
-            $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
-            Set-LocalUser -Name 'runneradmin' -Password $securePassword
-            $loginPasswordConfigured = $true
-            Write-Host 'Windows account runneradmin password was set.'
-          } catch {
-            Write-Warning "Could not set runneradmin password; keeping the current desktop session. $($_.Exception.Message)"
-          }
-          "WINDOWS_LOGIN_PASSWORD_CONFIGURED=$($loginPasswordConfigured.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          $computer = Get-CimInstance -ClassName Win32_ComputerSystem
-          Write-Host "Operating system: $((Get-CimInstance Win32_OperatingSystem).Caption)"
-          Write-Host "Interactive user: $($computer.UserName)"
-          Write-Host "Tailscale IPv4: $tailscaleIp"
-          Write-Host "TightVNC service: $((Get-Service tvnserver).Status)"
-
-      - name: Verify private VNC endpoint and password authentication
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ip = $env:TAILSCALE_IP
-          $client = [System.Net.Sockets.TcpClient]::new()
-          try {
-            $client.Connect($ip, 5900)
-            $stream = $client.GetStream()
-            $stream.ReadTimeout = 8000
-            $stream.WriteTimeout = 8000
-
-            $greetingBytes = New-Object byte[] 12
-            $offset = 0
-            while ($offset -lt $greetingBytes.Length) {
-              $count = $stream.Read($greetingBytes, $offset, $greetingBytes.Length - $offset)
-              if ($count -le 0) { throw 'VNC closed before sending its RFB greeting.' }
-              $offset += $count
-            }
-            $greeting = [Text.Encoding]::ASCII.GetString($greetingBytes)
-            if (-not $greeting.StartsWith('RFB ')) {
-              throw "Unexpected VNC greeting: $greeting"
-            }
-
-            $version = [Text.Encoding]::ASCII.GetBytes('RFB 003.008' + [char]10)
-            $stream.Write($version, 0, $version.Length)
-            $securityCount = $stream.ReadByte()
-            if ($securityCount -le 0) {
-              throw 'VNC did not offer any security type.'
-            }
-            $securityTypes = New-Object byte[] $securityCount
-            $offset = 0
-            while ($offset -lt $securityTypes.Length) {
-              $count = $stream.Read($securityTypes, $offset, $securityTypes.Length - $offset)
-              if ($count -le 0) { throw 'VNC closed during security negotiation.' }
-              $offset += $count
-            }
-            if (-not ($securityTypes -contains [byte]2)) {
-              throw "VNC did not offer password authentication. Offered: $($securityTypes -join ',')"
-            }
-            Write-Host "PASS: RFB greeting and VNC password authentication available at $ip port 5900."
-          }
-          finally {
-            if ($client) { $client.Dispose() }
-          }
-
-          $loginNote = if ($env:WINDOWS_LOGIN_PASSWORD_CONFIGURED -eq 'true') {
-            '- Windows login: runneradmin; password: repository secret VNC_PASSWORD.'
-          } else {
-            '- The current signed-in desktop session is preserved; runneradmin password reset was unavailable.'
-          }
-          @(
-            '## Windows Server 2022 desktop is ready'
-            ''
-            "- Connect with TigerVNC Viewer to: $ip::5900"
-            '- VNC password: first 8 characters of repository secret VNC_PASSWORD.'
-            $loginNote
-            '- Network access is restricted to the private Tailscale IPv4 range.'
-            '- This is the native GitHub-hosted Windows Server 2022 desktop, not a nested VM.'
-            '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-
       - name: Keep Windows Server desktop available for the full job window
         shell: powershell
         run: |
