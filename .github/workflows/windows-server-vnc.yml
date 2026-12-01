@@ -24,6 +24,25 @@ jobs:
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
 
     steps:
+      - name: Start OpenCode CLI install in the background
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npm = Get-Command npm -ErrorAction SilentlyContinue
+          if (-not $npm) {
+            Write-Warning 'npm was not found on PATH; skipping the background OpenCode CLI install.'
+            return
+          }
+
+          # cmd.exe runs npm.cmd and discards all output; nothing is awaited so
+          # the rest of the desktop setup starts immediately.
+          $npmArgs = '/c "' + $npm.Source + '" install -g @opencode/cli@latest >nul 2>&1'
+          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $npmArgs -WindowStyle Hidden -PassThru
+          Write-Host "Started background OpenCode CLI install (PID $($installer.Id)); setup continues without waiting."
+
+      - name: Check out repo assets
+        uses: actions/checkout@v4
+
       - name: Validate secrets and record the six-hour deadline
         shell: powershell
         run: |
@@ -85,6 +104,76 @@ jobs:
           }
           Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
           Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
+
+      - name: Apply hc1 theme to the desktop
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $theme = Join-Path $env:GITHUB_WORKSPACE '.github\runner\hc1.theme'
+          if (-not (Test-Path $theme)) {
+            throw "Theme file not found in checkout: $theme"
+          }
+
+          # Copying to the Desktop keeps a user-writable copy (the .theme handler
+          # stores its own copy under AppData when it is applied).
+          $desktopTheme = Join-Path ([Environment]::GetFolderPath('Desktop')) 'hc1.theme'
+          Copy-Item -Path $theme -Destination $desktopTheme -Force
+          Start-Process -FilePath $desktopTheme
+          Start-Sleep -Seconds 3
+          Write-Host "Applied theme: $desktopTheme"
+
+      - name: Set console fonts to Cascadia Mono 18
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fontName = 'Cascadia Mono'
+          $fontSize = 18 -shl 16
+
+          # Classic conhost windows (cmd.exe and PowerShell consoles).
+          # REG_DWORD FontSize stores height in the high word, width in the low word.
+          $consoleKeys = @('HKCU:\Console')
+          $consoleKeys += Get-ChildItem 'HKCU:\Console' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          foreach ($key in $consoleKeys) {
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name FaceName -Type String -Value $fontName
+            Set-ItemProperty -Path $key -Name FontSize -Type DWord -Value $fontSize
+            Set-ItemProperty -Path $key -Name FontFamily -Type DWord -Value 0
+          }
+          Write-Host "Conhost font set to $fontName at size 18 ($($consoleKeys.Count) registry keys)."
+
+          # Windows Terminal: merge into existing settings when present; create
+          # defaults otherwise. This is harmless on images without Terminal.
+          foreach ($family in @('Microsoft.WindowsTerminal_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe')) {
+            $stateDir = Join-Path $env:LOCALAPPDATA "Packages\$family\LocalState"
+            New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+            $settingsPath = Join-Path $stateDir 'settings.json'
+
+            $settings = $null
+            if (Test-Path $settingsPath) {
+              try {
+                $settings = Get-Content -Path $settingsPath -Raw | ConvertFrom-Json
+              } catch {
+                Write-Warning "Could not parse $settingsPath; leaving it unchanged. $($_.Exception.Message)"
+                continue
+              }
+            }
+            if (-not $settings) { $settings = [pscustomobject]@{} }
+            if (-not $settings.profiles) {
+              $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults) {
+              $settings.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults.font) {
+              $settings.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{})
+            }
+            $settings.profiles.defaults.font.face = $fontName
+            $settings.profiles.defaults.font.size = 18
+
+            $json = $settings | ConvertTo-Json -Depth 32
+            [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Windows Terminal font configured: $settingsPath"
+          }
 
       - name: Try to install Process Hacker (optional)
         shell: powershell
