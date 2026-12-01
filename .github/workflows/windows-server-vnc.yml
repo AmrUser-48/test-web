@@ -265,6 +265,68 @@ jobs:
             '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
+      - name: Enable optional RDP with Unicode clipboard over Tailscale
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_LOGIN_PASSWORD_CONFIGURED -ne 'true') {
+            Write-Warning 'runneradmin password was not configured; skipping optional RDP. VNC remains available.'
+            exit 0
+          }
+
+          $ip = $env:TAILSCALE_IP
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+            throw 'TAILSCALE_IP is unavailable; cannot safely scope the RDP firewall rule.'
+          }
+
+          # Enable Remote Desktop with Network Level Authentication.
+          $terminalServer = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          Set-ItemProperty -Path $terminalServer -Name fDenyTSConnections -Type DWord -Value 0
+          Set-ItemProperty -Path $rdpTcp -Name UserAuthentication -Type DWord -Value 1
+
+          # Explicitly allow clipboard redirection in the machine policy.
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $policy -Force | Out-Null
+          Set-ItemProperty -Path $policy -Name fDisableClip -Type DWord -Value 0
+
+          $user = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
+          $rdpUsers = Get-LocalGroup -SID 'S-1-5-32-555' -ErrorAction Stop
+          $membership = Get-LocalGroupMember -Group $rdpUsers -ErrorAction Stop |
+            Where-Object { $_.SID -and $_.SID.Value -eq $user.SID.Value }
+          if (-not $membership) {
+            Add-LocalGroupMember -Group $rdpUsers -Member $user
+          }
+
+          Set-Service -Name 'TermService' -StartupType Automatic
+          Start-Service -Name 'TermService'
+          (Get-Service -Name 'TermService').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+          # Do not enable the broad built-in RDP firewall group. Permit only
+          # inbound connections addressed to the Tailscale IP from tailnet IPs.
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $listener = Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $listener) {
+            throw 'Remote Desktop did not create a TCP listener on port 3389.'
+          }
+
+          @(
+            '## Optional Windows Remote Desktop connection'
+            ''
+            "- Connect with Windows Remote Desktop (mstsc.exe) to: $ip"
+            '- Username: runneradmin'
+            '- Password: full repository secret VNC_PASSWORD (not the first-eight-character VNC password).'
+            '- In mstsc, Local Resources > Clipboard must be checked.'
+            '- Clipboard redirection is enabled on the runner. Access is restricted to the private Tailscale IPv4 range.'
+            '- The existing VNC connection remains available.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "RDP listener is active on $($ip):3389; clipboard redirection is enabled and firewall-scoped to Tailscale."
+
       - name: Apply hc1 theme to the desktop
         shell: powershell
         run: |
