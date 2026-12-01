@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 defaults:
   run:
@@ -22,7 +22,7 @@ jobs:
     env:
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-      GH_PAT: ${{ secrets.GH_PAT }}
+      GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Start OpenCode CLI install in the background
@@ -41,14 +41,10 @@ jobs:
           $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $npmArgs -WindowStyle Hidden -PassThru
           Write-Host "Started background OpenCode CLI install (PID $($installer.Id)); setup continues without waiting."
 
-      - name: Authenticate GitHub CLI
+      - name: Configure GitHub CLI for this run
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
-            throw 'Set repository secret GH_PAT.'
-          }
-          $env:GH_PAT | gh auth login --with-token
           gh auth setup-git
           gh auth status
 
