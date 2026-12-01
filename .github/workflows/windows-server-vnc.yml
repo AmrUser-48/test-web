@@ -29,17 +29,18 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $npm = Get-Command npm -ErrorAction SilentlyContinue
-          if (-not $npm) {
-            Write-Warning 'npm was not found on PATH; skipping the background OpenCode CLI install.'
+          $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+          if (-not $npmCommand) {
+            Write-Warning 'npm.cmd was not found on PATH; skipping the background OpenCode CLI install.'
             return
           }
 
-          # cmd.exe runs npm.cmd and discards all output; nothing is awaited so
-          # the rest of the desktop setup starts immediately.
-          $npmArgs = '/c "' + $npm.Source + '" install -g @opencode/cli@latest >nul 2>&1'
-          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $npmArgs -WindowStyle Hidden -PassThru
-          Write-Host "Started background OpenCode CLI install (PID $($installer.Id)); setup continues without waiting."
+          # Invoke the Windows npm.cmd shim explicitly. Do not resolve "npm"
+          # because PowerShell may select npm.ps1, which cmd.exe can open via
+          # its file association instead of executing. Do not wait for install.
+          $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
+          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
+          Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
 
       - name: Authenticate GitHub CLI (optional)
         shell: powershell
