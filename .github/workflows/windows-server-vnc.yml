@@ -303,8 +303,10 @@ jobs:
           Start-Service -Name 'TermService'
           (Get-Service -Name 'TermService').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 
-          # Do not enable the broad built-in RDP firewall group. Permit only
-          # inbound connections addressed to the Tailscale IP from tailnet IPs.
+          # Disable broad built-in RDP rules, then permit only inbound
+          # connections addressed to the Tailscale IP from tailnet IPs.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
           Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
           New-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
@@ -324,7 +326,7 @@ jobs:
             '## Optional Windows Remote Desktop connection'
             ''
             "- Connect with Windows Remote Desktop (mstsc.exe) to: $ip"
-            '- Username: runneradmin'
+            '- Username: .\\runneradmin'
             '- Password: full repository secret VNC_PASSWORD (not the first-eight-character VNC password).'
             '- In mstsc, Local Resources > Clipboard must be checked.'
             '- Clipboard redirection is enabled on the runner. Access is restricted to the private Tailscale IPv4 range.'
