@@ -22,6 +22,7 @@ jobs:
     env:
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      GH_PAT: ${{ secrets.GH_PAT }}
 
     steps:
       - name: Start OpenCode CLI install in the background
@@ -39,6 +40,17 @@ jobs:
           $npmArgs = '/c "' + $npm.Source + '" install -g @opencode/cli@latest >nul 2>&1'
           $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $npmArgs -WindowStyle Hidden -PassThru
           Write-Host "Started background OpenCode CLI install (PID $($installer.Id)); setup continues without waiting."
+
+      - name: Authenticate GitHub CLI
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            throw 'Set repository secret GH_PAT.'
+          }
+          $env:GH_PAT | gh auth login --with-token
+          gh auth setup-git
+          gh auth status
 
       - name: Check out repo assets
         uses: actions/checkout@v4
