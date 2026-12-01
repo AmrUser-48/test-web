@@ -463,7 +463,7 @@ jobs:
           } catch {
             Write-Warning "Optional Process Hacker setup failed; continuing with the VNC setup. $($_.Exception.Message)"
           }
-          Write-Host 'Continuing with the required TightVNC setup.'
+          Write-Host 'Continuing with the desktop session.'
           
       - name: Keep Windows Server desktop available for the full job window
         shell: powershell
