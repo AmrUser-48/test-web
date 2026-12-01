@@ -25,56 +25,6 @@ jobs:
       GH_PAT: ${{ secrets.GH_PAT }}
 
     steps:
-      - name: Start OpenCode CLI install in the background
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
-          if (-not $npmCommand) {
-            Write-Warning 'npm.cmd was not found on PATH; skipping the background OpenCode CLI install.'
-            return
-          }
-
-          # Invoke the Windows npm.cmd shim explicitly. Do not resolve "npm"
-          # because PowerShell may select npm.ps1, which cmd.exe can open via
-          # its file association instead of executing. Do not wait for install.
-          $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
-          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
-          Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
-
-      - name: Authenticate GitHub CLI (optional)
-        shell: powershell
-        continue-on-error: true
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
-            Write-Warning 'GH_PAT is empty; skipping optional GitHub CLI authentication.'
-            exit 0
-          }
-
-          $env:GH_PAT | gh auth login --with-token
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning 'GH_PAT was rejected by GitHub; continuing without GitHub CLI authentication.'
-            gh auth logout --hostname github.com 2>$null
-            exit 0
-          }
-
-          gh auth setup-git
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning 'Git credential setup failed; continuing without GitHub CLI git integration.'
-            exit 0
-          }
-
-          gh auth status
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning 'GitHub CLI authentication could not be verified; continuing.'
-            exit 0
-          }
-          Write-Host 'GitHub CLI authentication succeeded.'
-
-      - name: Check out repo assets
-        uses: actions/checkout@v4
-
       - name: Validate secrets and record the six-hour deadline
         shell: powershell
         run: |
@@ -96,46 +46,6 @@ jobs:
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: github-winserver-${{ github.run_id }}
-
-      - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-TimeZone -Id 'FLE Standard Time'
-          Write-Host "Time zone: $((Get-TimeZone).Id)"
-
-          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-          New-Item -Path $personalize -Force | Out-Null
-          Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
-          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 0
-          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 0
-
-          $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
-          New-Item -Path $visualEffects -Force | Out-Null
-          Set-ItemProperty -Path $visualEffects -Name VisualFXSetting -Type DWord -Value 2
-
-          $desktop = 'HKCU:\Control Panel\Desktop'
-          Set-ItemProperty -Path $desktop -Name UserPreferencesMask -Type Binary -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
-          Set-ItemProperty -Path $desktop -Name DragFullWindows -Value '0'
-          Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
-          Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
-
-          $languages = New-WinUserLanguageList -Language 'en-US'
-          $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
-          $languages.Add($ukrainian[0])
-          $languages[0].InputMethodTips.Clear()
-          $languages[0].InputMethodTips.Add('0409:00000409')
-          $languages[1].InputMethodTips.Clear()
-          $languages[1].InputMethodTips.Add('0422:00020422')
-          Set-WinUserLanguageList -LanguageList $languages -Force
-          Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
-
-          Write-Host 'Configured input languages:'
-          Get-WinUserLanguageList | ForEach-Object {
-            Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
-          }
-          Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
-          Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
       - name: Install and configure TightVNC Server
         shell: powershell
@@ -264,6 +174,96 @@ jobs:
             '- This is the native GitHub-hosted Windows Server 2022 desktop, not a nested VM.'
             '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Start OpenCode CLI install in the background
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+          if (-not $npmCommand) {
+            Write-Warning 'npm.cmd was not found on PATH; skipping the background OpenCode CLI install.'
+            return
+          }
+
+          # Invoke the Windows npm.cmd shim explicitly. Do not resolve "npm"
+          # because PowerShell may select npm.ps1, which cmd.exe can open via
+          # its file association instead of executing. Do not wait for install.
+          $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
+          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
+          Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
+
+      - name: Authenticate GitHub CLI (optional)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty; skipping optional GitHub CLI authentication.'
+            exit 0
+          }
+
+          $env:GH_PAT | gh auth login --with-token
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'GH_PAT was rejected by GitHub; continuing without GitHub CLI authentication.'
+            gh auth logout --hostname github.com 2>$null
+            exit 0
+          }
+
+          gh auth setup-git
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Git credential setup failed; continuing without GitHub CLI git integration.'
+            exit 0
+          }
+
+          gh auth status
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'GitHub CLI authentication could not be verified; continuing.'
+            exit 0
+          }
+          Write-Host 'GitHub CLI authentication succeeded.'
+
+      - name: Check out repo assets
+        uses: actions/checkout@v4
+
+      - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-TimeZone -Id 'FLE Standard Time'
+          Write-Host "Time zone: $((Get-TimeZone).Id)"
+
+          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $personalize -Force | Out-Null
+          Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 0
+
+          $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $visualEffects -Force | Out-Null
+          Set-ItemProperty -Path $visualEffects -Name VisualFXSetting -Type DWord -Value 2
+
+          $desktop = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty -Path $desktop -Name UserPreferencesMask -Type Binary -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
+          Set-ItemProperty -Path $desktop -Name DragFullWindows -Value '0'
+          Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
+          Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
+
+          $languages = New-WinUserLanguageList -Language 'en-US'
+          $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
+          $languages.Add($ukrainian[0])
+          $languages[0].InputMethodTips.Clear()
+          $languages[0].InputMethodTips.Add('0409:00000409')
+          $languages[1].InputMethodTips.Clear()
+          $languages[1].InputMethodTips.Add('0422:00020422')
+          Set-WinUserLanguageList -LanguageList $languages -Force
+          Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
+
+          Write-Host 'Configured input languages:'
+          Get-WinUserLanguageList | ForEach-Object {
+            Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
+          }
+          Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
+          Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
       - name: Enable optional RDP with Unicode clipboard over Tailscale
         shell: powershell
@@ -475,6 +475,13 @@ jobs:
           }
 
       - name: Stop VNC service and remove firewall rule
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Stop-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
+          Get-NetFirewallRule -DisplayName 'GitHub runner TightVNC over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
         if: always()
         shell: powershell
         run: |
