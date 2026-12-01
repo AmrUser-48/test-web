@@ -481,10 +481,3 @@ jobs:
           $ErrorActionPreference = 'Continue'
           Stop-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
           Get-NetFirewallRule -DisplayName 'GitHub runner TightVNC over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-
-        if: always()
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Stop-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
-          Get-NetFirewallRule -DisplayName 'GitHub runner TightVNC over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
