@@ -215,8 +215,8 @@ jobs:
             if (-not $settings.profiles.defaults.font) {
               $settings.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{})
             }
-            $settings.profiles.defaults.font.face = $fontName
-            $settings.profiles.defaults.font.size = 18
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name face -Value $fontName -Force
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name size -Value 18 -Force
 
             $json = $settings | ConvertTo-Json -Depth 32
             [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false))
