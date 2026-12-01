@@ -153,24 +153,41 @@ jobs:
           Start-Sleep -Seconds 3
           Write-Host "Applied theme: $desktopTheme"
 
-      - name: Set console fonts to Cascadia Mono 18
+      - name: Set cmd and console fonts
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $fontName = 'Cascadia Mono'
+          Add-Type -AssemblyName System.Drawing
+          $installedFonts = (New-Object System.Drawing.Text.InstalledFontCollection).Families |
+            ForEach-Object { $_.Name }
+          if ($installedFonts -notcontains $fontName) {
+            Write-Warning "'$fontName' is not installed; using Consolas for classic cmd.exe consoles."
+            $fontName = 'Consolas'
+          }
+
+          # TrueType fixed-pitch console font: FF_MODERN (0x30) + TMPF_TRUETYPE
+          # and the console's fixed-pitch flag (0x06) = 0x36.
+          $fontFamily = 0x36
+          $fontWeight = 400
           $fontSize = 18 -shl 16
 
-          # Classic conhost windows (cmd.exe and PowerShell consoles).
-          # REG_DWORD FontSize stores height in the high word, width in the low word.
-          $consoleKeys = @('HKCU:\Console')
-          $consoleKeys += Get-ChildItem 'HKCU:\Console' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          # cmd.exe has its own application-specific settings key. Create it
+          # explicitly so an old per-app setting cannot override the defaults.
+          $cmdKey = 'HKCU:\Console\%SystemRoot%_system32_cmd.exe'
+          $consoleKeys = @('HKCU:\Console', $cmdKey)
+          $consoleKeys += Get-ChildItem 'HKCU:\Console' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path 'HKCU:\Console' $_.PSChildName } |
+            Where-Object { $_ -notin $consoleKeys }
+
           foreach ($key in $consoleKeys) {
             New-Item -Path $key -Force | Out-Null
             Set-ItemProperty -Path $key -Name FaceName -Type String -Value $fontName
             Set-ItemProperty -Path $key -Name FontSize -Type DWord -Value $fontSize
-            Set-ItemProperty -Path $key -Name FontFamily -Type DWord -Value 0
+            Set-ItemProperty -Path $key -Name FontFamily -Type DWord -Value $fontFamily
+            Set-ItemProperty -Path $key -Name FontWeight -Type DWord -Value $fontWeight
           }
-          Write-Host "Conhost font set to $fontName at size 18 ($($consoleKeys.Count) registry keys)."
+          Write-Host "Classic console font configured: $fontName, size 18, including the cmd.exe profile."
 
           # Windows Terminal: merge into existing settings when present; create
           # defaults otherwise. This is harmless on images without Terminal.
