@@ -326,7 +326,7 @@ jobs:
             '## Optional Windows Remote Desktop connection'
             ''
             "- Connect with Windows Remote Desktop (mstsc.exe) to: $ip"
-            '- Username: .\\runneradmin'
+            '- Username: .\runneradmin'
             '- Password: full repository secret VNC_PASSWORD (not the first-eight-character VNC password).'
             '- In mstsc, Local Resources > Clipboard must be checked.'
             '- Clipboard redirection is enabled on the runner. Access is restricted to the private Tailscale IPv4 range.'
