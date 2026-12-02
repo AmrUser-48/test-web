@@ -335,14 +335,11 @@ Start-Process -FilePath $Mstsc -ArgumentList ('"' + $RdpFile + '"')
 # MAP RUNNER SHARED FOLDER (NON-FATAL TO RDP)
 # ============================================================
 
-# ============================================================
-# MAP RUNNER SHARED FOLDER
-# ============================================================
-
 $DriveName = $SharedDriveLetter
 $DriveMap = $DriveName + ':'
 $DriveRoot = $DriveMap + '\'
 $SharePath = "\\$RemoteIp\Shared"
+$SmbMapped = $false
 
 Write-Host "Mapping $SharePath to $DriveRoot..."
 
@@ -378,6 +375,7 @@ New-PSDrive -Name $DriveName -PSProvider FileSystem -Root $SharePath -Credential
 if (-not (Test-Path -LiteralPath $DriveRoot)) {
     throw "The SMB drive was mapped but cannot be accessed: $DriveRoot"
 }
+$SmbMapped = $true
 Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList $DriveRoot
 Write-Host "Runner Shared folder mapped to $DriveRoot."
 } catch {
@@ -388,5 +386,5 @@ Write-Host "Runner Shared folder mapped to $DriveRoot."
 Write-Host ''
 Write-Host "Runner $RunId is ready."
 Write-Host "RDP address: $RemoteIp"
-Write-Host "Shared drive: $(if (Test-Path -LiteralPath $DriveRoot) { $DriveRoot } else { 'not mapped' })"
+Write-Host "Shared drive: $(if ($SmbMapped) { $DriveRoot } else { 'not mapped' })"
 Write-Host 'The GitHub Actions job keeps the remote server running.'
