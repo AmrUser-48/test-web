@@ -306,17 +306,18 @@ $RdpUsername = '.\runneradmin'
 # ============================================================
 
 $DriveName = $SharedDriveLetter
-$DriveRoot = $DriveName + ':\'
+$DriveMap = $DriveName + ':'
+$DriveRoot = $DriveMap + '\'
 $SharePath = "\\$RemoteIp\Shared"
 
 Write-Host "Mapping $SharePath to $DriveRoot..."
 
-$ExistingMapping = Get-SmbMapping -LocalPath $DriveRoot -ErrorAction SilentlyContinue
+$ExistingMapping = Get-SmbMapping -LocalPath $DriveMap -ErrorAction SilentlyContinue
 if ($ExistingMapping) {
     if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.64\.|github-winserver-)') {
         throw "Drive $DriveRoot is already mapped to $($ExistingMapping.RemotePath). Change SharedDriveLetter or remove that mapping first."
     }
-    Remove-SmbMapping -LocalPath $DriveRoot -Force -UpdateProfile -ErrorAction Stop
+    Remove-SmbMapping -LocalPath $DriveMap -Force -UpdateProfile -ErrorAction Stop
 }
 
 $ExistingDrive = Get-PSDrive -Name $DriveName -ErrorAction SilentlyContinue
