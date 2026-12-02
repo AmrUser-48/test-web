@@ -299,47 +299,16 @@ Assert-WorkflowActive
 if (-not $SmbReady) { throw 'SMB port 445 did not become available. The runner Shared folder was not ready.' }
 
 # ============================================================
-# SAVE RDP CREDENTIAL
+# SAVE CREDENTIAL AND LAUNCH RDP IMMEDIATELY
 # ============================================================
 
 $RdpUsername = '.\runneradmin'
-[RdpCredentialStore]::Save("TERMSRV/$RemoteIp", $RdpUsername, $RdpPassword)
-
-# ============================================================
-# MAP RUNNER SHARED FOLDER
-# ============================================================
-
-$DriveName = $SharedDriveLetter
-$DriveMap = $DriveName + ':'
-$DriveRoot = $DriveMap + '\'
-$SharePath = "\\$RemoteIp\Shared"
-
-Write-Host "Mapping $SharePath to $DriveRoot..."
-
-$ExistingMapping = Get-SmbMapping -LocalPath $DriveMap -ErrorAction SilentlyContinue
-if ($ExistingMapping) {
-    if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.64\.|github-winserver-)') {
-        throw "Drive $DriveRoot is already mapped to $($ExistingMapping.RemotePath). Change SharedDriveLetter or remove that mapping first."
-    }
-    Remove-SmbMapping -LocalPath $DriveMap -Force -UpdateProfile -ErrorAction Stop
+try {
+    [RdpCredentialStore]::Save("TERMSRV/$RemoteIp", $RdpUsername, $RdpPassword)
+    Write-Host 'RDP credentials saved in Windows Credential Manager.'
+} catch {
+    Write-Warning "Could not save RDP credentials; Remote Desktop may prompt for the password. $($_.Exception.Message)"
 }
-
-$ExistingDrive = Get-PSDrive -Name $DriveName -ErrorAction SilentlyContinue
-if ($ExistingDrive -and -not $ExistingMapping) {
-    throw "Drive $DriveRoot is already in use by $($ExistingDrive.Root). Change SharedDriveLetter."
-}
-
-$SmbSecurePassword = ConvertTo-SecureString $RdpPassword -AsPlainText -Force
-$SmbCredential = New-Object System.Management.Automation.PSCredential('.\runneradmin', $SmbSecurePassword)
-
-New-PSDrive -Name $DriveName -PSProvider FileSystem -Root $SharePath -Credential $SmbCredential -Persist -Scope Global | Out-Null
-if (-not (Test-Path -LiteralPath $DriveRoot)) {
-    throw "The SMB drive was mapped but cannot be accessed: $DriveRoot"
-}
-
-# ============================================================
-# CREATE RDP PROFILE
-# ============================================================
 
 $RdpFile = Join-Path $env:TEMP "github-runner-$RunId.rdp"
 $RdpSettings = @(
@@ -365,23 +334,59 @@ $RdpSettings = @(
 )
 $RdpSettings | Set-Content -LiteralPath $RdpFile -Encoding ASCII
 
-# ============================================================
-# LAUNCH RDP AND OPEN SHARED FOLDER
-# ============================================================
-
 Assert-WorkflowActive
 Write-Host ''
 Write-Host "RDP: $RemoteIp"
 Write-Host "Resolution: $DesktopWidth x $DesktopHeight"
 Write-Host "Color depth: $ColorDepth-bit"
-Write-Host "Runner Shared folder: $SharePath"
-Write-Host "Local mapped drive: $DriveRoot"
-Write-Host 'Credentials saved in Windows Credential Manager.'
-
+Write-Host 'Launching Remote Desktop now...'
 Start-Process -FilePath $Mstsc -ArgumentList ('"' + $RdpFile + '"')
+
+# ============================================================
+# MAP RUNNER SHARED FOLDER (NON-FATAL TO RDP)
+# ============================================================
+
+# ============================================================
+# MAP RUNNER SHARED FOLDER
+# ============================================================
+
+$DriveName = $SharedDriveLetter
+$DriveMap = $DriveName + ':'
+$DriveRoot = $DriveMap + '\'
+$SharePath = "\\$RemoteIp\Shared"
+
+Write-Host "Mapping $SharePath to $DriveRoot..."
+
+try {
+$ExistingMapping = Get-SmbMapping -LocalPath $DriveMap -ErrorAction SilentlyContinue
+if ($ExistingMapping) {
+    if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.64\.|github-winserver-)') {
+        throw "Drive $DriveRoot is already mapped to $($ExistingMapping.RemotePath). Change SharedDriveLetter or remove that mapping first."
+    }
+    Remove-SmbMapping -LocalPath $DriveMap -Force -UpdateProfile -ErrorAction Stop
+}
+
+$ExistingDrive = Get-PSDrive -Name $DriveName -ErrorAction SilentlyContinue
+if ($ExistingDrive -and -not $ExistingMapping) {
+    throw "Drive $DriveRoot is already in use by $($ExistingDrive.Root). Change SharedDriveLetter."
+}
+
+$SmbSecurePassword = ConvertTo-SecureString $RdpPassword -AsPlainText -Force
+$SmbCredential = New-Object System.Management.Automation.PSCredential('.\runneradmin', $SmbSecurePassword)
+
+New-PSDrive -Name $DriveName -PSProvider FileSystem -Root $SharePath -Credential $SmbCredential -Persist -Scope Global | Out-Null
+if (-not (Test-Path -LiteralPath $DriveRoot)) {
+    throw "The SMB drive was mapped but cannot be accessed: $DriveRoot"
+}
 Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList $DriveRoot
+Write-Host "Runner Shared folder mapped to $DriveRoot."
+} catch {
+    Write-Warning "RDP is running, but the Shared folder could not be mapped: $($_.Exception.Message)"
+    Write-Warning "You can still connect to the runner using the RDP window."
+}
 
 Write-Host ''
 Write-Host "Runner $RunId is ready."
-Write-Host "Use $DriveRoot to exchange files with the runner."
+Write-Host "RDP address: $RemoteIp"
+Write-Host "Shared drive: $(if (Test-Path -LiteralPath $DriveRoot) { $DriveRoot } else { 'not mapped' })"
 Write-Host 'The GitHub Actions job keeps the remote server running.'
