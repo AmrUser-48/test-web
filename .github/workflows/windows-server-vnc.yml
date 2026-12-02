@@ -158,7 +158,7 @@ jobs:
 
           New-Item -ItemType Directory -Path $sharePath -Force | Out-Null
           $account = "$env:COMPUTERNAME\runneradmin"
-          $grant = "\${account}:(OI)(CI)F"
+          $grant = "${account}:(OI)(CI)F"
           & icacls.exe $sharePath /inheritance:e /grant:r $grant /T /C
           if ($LASTEXITCODE -ne 0) {
             throw 'Could not grant runneradmin full access to the Shared folder.'
