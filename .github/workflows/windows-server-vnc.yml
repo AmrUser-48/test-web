@@ -145,6 +145,60 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
 
+      - name: Create desktop Shared folder and private SMB share
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sharePath = 'C:\Users\runneradmin\Desktop\Shared'
+          $shareName = 'Shared'
+          $ip = $env:TAILSCALE_IP
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+            throw 'TAILSCALE_IP is missing; cannot bind the SMB firewall rule.'
+          }
+
+          New-Item -ItemType Directory -Path $sharePath -Force | Out-Null
+          $account = "$env:COMPUTERNAME\runneradmin"
+          $grant = "\${account}:(OI)(CI)F"
+          & icacls.exe $sharePath /inheritance:e /grant:r $grant /T /C
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not grant runneradmin full access to the Shared folder.'
+          }
+
+          Set-Service -Name LanmanServer -StartupType Automatic
+          Start-Service -Name LanmanServer
+          (Get-Service -Name LanmanServer).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+          Get-SmbShare -Name $shareName -ErrorAction SilentlyContinue |
+            Remove-SmbShare -Force -Confirm:$false
+          New-SmbShare -Name $shareName -Path $sharePath -FullAccess $account -Description 'Temporary private Shared folder over Tailscale' | Out-Null
+
+          Get-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'File and Printer Sharing (SMB-In)' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 445 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $listener = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while (-not $listener -and [DateTime]::UtcNow -lt $deadline) {
+            $listener = Get-NetTCPConnection -State Listen -LocalPort 445 -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $listener) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $listener) {
+            throw 'SMB did not start listening on TCP 445.'
+          }
+
+          @(
+            '## Shared folder is ready'
+            ''
+            "- Runner folder: $sharePath"
+            "- Network path: \\$ip\Shared"
+            '- Access is restricted by Windows Firewall to the Tailscale IPv4 range.'
+            '- SMB authentication uses runneradmin and the existing VNC_PASSWORD secret.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "Created $sharePath and shared it as \\$ip\Shared over Tailscale."
+
       - name: Start OpenCode CLI install in the background
         shell: powershell
         run: |
@@ -375,100 +429,14 @@ jobs:
             Start-Sleep -Seconds ([int][Math]::Max(1, [Math]::Min(60, $remaining)))
           }
 
-      - name: Remove RDP firewall rule
+      - name: Remove temporary SMB and RDP firewall rules
         if: always()
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule) {
-            throw "Tailscale did not return a valid IPv4 address: $ip"
-          }
-          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8
-
-          # This runner is ephemeral. Relax only its local password-complexity
-          # requirement so the existing VNC_PASSWORD can also be the Windows
-          # login password. No new secret is introduced.
-          $securityTemplate = Join-Path $env:RUNNER_TEMP 'rdp-local-security.inf'
-          $securityDatabase = Join-Path $env:RUNNER_TEMP 'rdp-local-security.sdb'
-          & secedit.exe /export /cfg $securityTemplate /areas SECURITYPOLICY
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $securityTemplate)) {
-            throw 'Could not export the runner local security policy.'
-          }
-
-          $policyLines = @(Get-Content -LiteralPath $securityTemplate)
-          $systemAccessIndex = [Array]::IndexOf($policyLines, '[System Access]')
-          if ($systemAccessIndex -lt 0) {
-            throw 'The exported security template has no [System Access] section.'
-          }
-          $complexityIndex = -1
-          for ($i = $systemAccessIndex + 1; $i -lt $policyLines.Count; $i++) {
-            if ($policyLines[$i] -match '^\s*\[') { break }
-            if ($policyLines[$i] -match '^\s*PasswordComplexity\s*=') {
-              $complexityIndex = $i
-              break
-            }
-          }
-          if ($complexityIndex -ge 0) {
-            $policyLines[$complexityIndex] = 'PasswordComplexity = 0'
-          } else {
-            $policyLines = @($policyLines[0..$systemAccessIndex]) + 'PasswordComplexity = 0' + @($policyLines[($systemAccessIndex + 1)..($policyLines.Count - 1)])
-          }
-          Set-Content -LiteralPath $securityTemplate -Value $policyLines -Encoding Unicode
-          & secedit.exe /configure /db $securityDatabase /cfg $securityTemplate /overwrite /areas SECURITYPOLICY /quiet
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Could not relax local password complexity on this ephemeral runner.'
-          }
-
-          $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
-          Set-LocalUser -Name 'runneradmin' -Password $securePassword
-          Write-Host 'Set runneradmin password from the existing VNC_PASSWORD secret; no additional password secret is used.'
-
-          $user = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
-          $rdpUsers = Get-LocalGroup -SID 'S-1-5-32-555' -ErrorAction Stop
-          $membership = Get-LocalGroupMember -Group $rdpUsers -ErrorAction SilentlyContinue |
-            Where-Object { $_.SID -and $_.SID.Value -eq $user.SID.Value }
-          if (-not $membership) {
-            Add-LocalGroupMember -Group $rdpUsers -Member $user
-          }
-
-          $terminalServer = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
-          Set-ItemProperty -Path $terminalServer -Name fDenyTSConnections -Type DWord -Value 0
-          Set-ItemProperty -Path $rdpTcp -Name UserAuthentication -Type DWord -Value 1
-
-          $clipboardPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-          New-Item -Path $clipboardPolicy -Force | Out-Null
-          Set-ItemProperty -Path $clipboardPolicy -Name fDisableClip -Type DWord -Value 0
-
-          Set-Service -Name 'TermService' -StartupType Automatic
-          Start-Service -Name 'TermService'
-          (Get-Service -Name 'TermService').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-
-          # Disable broad built-in rules; allow RDP only over the private tailnet.
-          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue |
-            Disable-NetFirewallRule
+          Get-SmbShare -Name 'Shared' -ErrorAction SilentlyContinue |
+            Remove-SmbShare -Force -Confirm:$false
+          Get-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
           Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
-          New-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
-
-          $listener = $null
-          $deadline = [DateTime]::UtcNow.AddSeconds(30)
-          while (-not $listener -and [DateTime]::UtcNow -lt $deadline) {
-            $listener = Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if (-not $listener) { Start-Sleep -Seconds 1 }
-          }
-          if (-not $listener) {
-            throw 'Remote Desktop did not start listening on TCP 3389.'
-          }
-
-          @(
-            '## Windows Remote Desktop is ready'
-            ''
-            "- Connect with mstsc.exe to: $ip"
-            '- Username: .\runneradmin'
-            '- Password: the same full VNC_PASSWORD repository secret.'
-            '- In Remote Desktop Connection: Local Resources > Clipboard must be checked.'
-            '- RDP firewall access is restricted to the private Tailscale IPv4 range.'
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
