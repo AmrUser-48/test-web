@@ -1,4 +1,4 @@
-name: Temporary Windows Server 2022 desktop (VNC over Tailscale)
+name: Temporary Windows Server 2022 desktop (RDP over Tailscale)
 
 on:
   workflow_dispatch:
@@ -47,124 +47,13 @@ jobs:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: github-winserver-${{ github.run_id }}
 
-      - name: Install and configure TightVNC Server
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tailscale = Get-Command tailscale -ErrorAction Stop
-          $tailscaleIp = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
-          if ($tailscaleIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
-            throw "Tailscale did not return a valid IPv4 address: $tailscaleIp"
-          }
-          "TAILSCALE_IP=$tailscaleIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          $vncPassword = $env:VNC_PASSWORD.Substring(0, 8)
-          $installer = Join-Path $env:RUNNER_TEMP 'tightvnc-2.8.90-x64.msi'
-          $downloadUrl = 'https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-gpl-setup-64bit.msi'
-          Write-Host 'Downloading official TightVNC 2.8.90 installer...'
-          Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
-
-          $msiArguments = '/i "' + $installer + '" /quiet /norestart ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=1 SERVER_ADD_FIREWALL_EXCEPTION=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_PASSWORD=1 VALUE_OF_PASSWORD="' + $vncPassword + '"'
-          $install = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArguments -Wait -PassThru -NoNewWindow
-          if ($install.ExitCode -notin @(0, 3010)) {
-            throw "TightVNC MSI installation failed with exit code $($install.ExitCode)."
-          }
-
-          $serverExe = Join-Path $env:ProgramFiles 'TightVNC\tvnserver.exe'
-          if (-not (Test-Path $serverExe)) {
-            throw 'TightVNC server executable was not installed.'
-          }
-
-          $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
-          if (-not $service) {
-            & $serverExe -install -silent
-            Start-Sleep -Seconds 2
-            $service = Get-Service -Name 'tvnserver' -ErrorAction SilentlyContinue
-          }
-          if (-not $service) {
-            throw 'TightVNC service registration failed.'
-          }
-
-          Set-Service -Name 'tvnserver' -StartupType Automatic
-          if ((Get-Service -Name 'tvnserver').Status -ne 'Running') {
-            Start-Service -Name 'tvnserver'
-          }
-          (Get-Service -Name 'tvnserver').WaitForStatus('Running', [TimeSpan]::FromSeconds(45))
-
-          $ruleName = 'GitHub runner TightVNC over Tailscale'
-          Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-          New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5900 -LocalAddress $tailscaleIp -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
-
-          $computer = Get-CimInstance -ClassName Win32_ComputerSystem
-          Write-Host "Operating system: $((Get-CimInstance Win32_OperatingSystem).Caption)"
-          Write-Host "Interactive user: $($computer.UserName)"
-          Write-Host "Tailscale IPv4: $tailscaleIp"
-          Write-Host "TightVNC service: $((Get-Service tvnserver).Status)"
-
-      - name: Verify private VNC endpoint and password authentication
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ip = $env:TAILSCALE_IP
-          $client = [System.Net.Sockets.TcpClient]::new()
-          try {
-            $client.Connect($ip, 5900)
-            $stream = $client.GetStream()
-            $stream.ReadTimeout = 8000
-            $stream.WriteTimeout = 8000
-
-            $greetingBytes = New-Object byte[] 12
-            $offset = 0
-            while ($offset -lt $greetingBytes.Length) {
-              $count = $stream.Read($greetingBytes, $offset, $greetingBytes.Length - $offset)
-              if ($count -le 0) { throw 'VNC closed before sending its RFB greeting.' }
-              $offset += $count
-            }
-            $greeting = [Text.Encoding]::ASCII.GetString($greetingBytes)
-            if (-not $greeting.StartsWith('RFB ')) {
-              throw "Unexpected VNC greeting: $greeting"
-            }
-
-            $version = [Text.Encoding]::ASCII.GetBytes('RFB 003.008' + [char]10)
-            $stream.Write($version, 0, $version.Length)
-            $securityCount = $stream.ReadByte()
-            if ($securityCount -le 0) {
-              throw 'VNC did not offer any security type.'
-            }
-            $securityTypes = New-Object byte[] $securityCount
-            $offset = 0
-            while ($offset -lt $securityTypes.Length) {
-              $count = $stream.Read($securityTypes, $offset, $securityTypes.Length - $offset)
-              if ($count -le 0) { throw 'VNC closed during security negotiation.' }
-              $offset += $count
-            }
-            if (-not ($securityTypes -contains [byte]2)) {
-              throw "VNC did not offer password authentication. Offered: $($securityTypes -join ',')"
-            }
-            Write-Host "PASS: RFB greeting and VNC password authentication available at $ip port 5900."
-          }
-          finally {
-            if ($client) { $client.Dispose() }
-          }
-
-          @(
-            '## Windows Server 2022 desktop is ready'
-            ''
-            "- Connect with TigerVNC Viewer to: $ip::5900"
-            '- VNC password: first 8 characters of repository secret VNC_PASSWORD.'
-            '- Network access is restricted to the private Tailscale IPv4 range.'
-            '- This is the native GitHub-hosted Windows Server 2022 desktop, not a nested VM.'
-            '- The session remains available for the full six-hour GitHub Actions job window. Setup time counts toward the limit.'
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-
       - name: Enable Remote Desktop using the existing VNC password
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $ip = $env:TAILSCALE_IP
-          if ([string]::IsNullOrWhiteSpace($ip)) {
-            throw 'TAILSCALE_IP is unavailable; refusing to expose RDP without a Tailscale-scoped firewall rule.'
-          }
+          $tailscale = Get-Command tailscale -ErrorAction Stop
+          $ip = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
+          if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}
 
           # This runner is ephemeral. Relax only its local password-complexity
           # requirement so the existing VNC_PASSWORD can also be the Windows
@@ -251,7 +140,334 @@ jobs:
             '- Password: the same full VNC_PASSWORD repository secret.'
             '- In Remote Desktop Connection: Local Resources > Clipboard must be checked.'
             '- RDP firewall access is restricted to the private Tailscale IPv4 range.'
-            '- TightVNC remains installed, using the first 8 characters of VNC_PASSWORD.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
+
+      - name: Start OpenCode CLI install in the background
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+          if (-not $npmCommand) {
+            Write-Warning 'npm.cmd was not found on PATH; skipping the background OpenCode CLI install.'
+            return
+          }
+
+          # Invoke the Windows npm.cmd shim explicitly. Do not resolve "npm"
+          # because PowerShell may select npm.ps1, which cmd.exe can open via
+          # its file association instead of executing. Do not wait for install.
+          $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
+          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
+          Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
+
+      - name: Authenticate GitHub CLI (optional)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty; skipping optional GitHub CLI authentication.'
+            exit 0
+          }
+
+          $env:GH_PAT | gh auth login --with-token
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'GH_PAT was rejected by GitHub; continuing without GitHub CLI authentication.'
+            gh auth logout --hostname github.com 2>$null
+            exit 0
+          }
+
+          gh auth setup-git
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Git credential setup failed; continuing without GitHub CLI git integration.'
+            exit 0
+          }
+
+          gh auth status
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'GitHub CLI authentication could not be verified; continuing.'
+            exit 0
+          }
+          Write-Host 'GitHub CLI authentication succeeded.'
+
+      - name: Check out repo assets
+        uses: actions/checkout@v4
+
+      - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-TimeZone -Id 'FLE Standard Time'
+          Write-Host "Time zone: $((Get-TimeZone).Id)"
+
+          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $personalize -Force | Out-Null
+          Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 0
+
+          $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $visualEffects -Force | Out-Null
+          Set-ItemProperty -Path $visualEffects -Name VisualFXSetting -Type DWord -Value 2
+
+          $desktop = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty -Path $desktop -Name UserPreferencesMask -Type Binary -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
+          Set-ItemProperty -Path $desktop -Name DragFullWindows -Value '0'
+          Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
+          Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
+
+          $languages = New-WinUserLanguageList -Language 'en-US'
+          $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
+          $languages.Add($ukrainian[0])
+          $languages[0].InputMethodTips.Clear()
+          $languages[0].InputMethodTips.Add('0409:00000409')
+          $languages[1].InputMethodTips.Clear()
+          $languages[1].InputMethodTips.Add('0422:00020422')
+          Set-WinUserLanguageList -LanguageList $languages -Force
+          Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
+
+          Write-Host 'Configured input languages:'
+          Get-WinUserLanguageList | ForEach-Object {
+            Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
+          }
+          Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
+          Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
+
+      - name: Apply hc1 theme to the desktop
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $theme = Join-Path $env:GITHUB_WORKSPACE '.github\runner\hc1.theme'
+          if (-not (Test-Path $theme)) {
+            throw "Theme file not found in checkout: $theme"
+          }
+
+          # Copying to the Desktop keeps a user-writable copy (the .theme handler
+          # stores its own copy under AppData when it is applied).
+          $desktopTheme = Join-Path ([Environment]::GetFolderPath('Desktop')) 'hc1.theme'
+          Copy-Item -Path $theme -Destination $desktopTheme -Force
+          Start-Process -FilePath $desktopTheme
+          Start-Sleep -Seconds 3
+          Write-Host "Applied theme: $desktopTheme"
+
+      - name: Set cmd and console fonts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fontName = 'Cascadia Mono'
+          Add-Type -AssemblyName System.Drawing
+          $installedFonts = (New-Object System.Drawing.Text.InstalledFontCollection).Families |
+            ForEach-Object { $_.Name }
+          if ($installedFonts -notcontains $fontName) {
+            Write-Warning "'$fontName' is not installed; using Consolas for classic cmd.exe consoles."
+            $fontName = 'Consolas'
+          }
+
+          # TrueType fixed-pitch console font: FF_MODERN (0x30) + TMPF_TRUETYPE
+          # and the console's fixed-pitch flag (0x06) = 0x36.
+          $fontFamily = 0x36
+          $fontWeight = 400
+          $fontSize = 18 -shl 16
+
+          # cmd.exe has its own application-specific settings key. Create it
+          # explicitly so an old per-app setting cannot override the defaults.
+          $cmdKey = 'HKCU:\Console\%SystemRoot%_system32_cmd.exe'
+          $consoleKeys = @('HKCU:\Console', $cmdKey)
+          $consoleKeys += Get-ChildItem 'HKCU:\Console' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path 'HKCU:\Console' $_.PSChildName } |
+            Where-Object { $_ -notin $consoleKeys }
+
+          foreach ($key in $consoleKeys) {
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name FaceName -Type String -Value $fontName
+            Set-ItemProperty -Path $key -Name FontSize -Type DWord -Value $fontSize
+            Set-ItemProperty -Path $key -Name FontFamily -Type DWord -Value $fontFamily
+            Set-ItemProperty -Path $key -Name FontWeight -Type DWord -Value $fontWeight
+          }
+          Write-Host "Classic console font configured: $fontName, size 18, including the cmd.exe profile."
+
+          # Windows Terminal: merge into existing settings when present; create
+          # defaults otherwise. This is harmless on images without Terminal.
+          foreach ($family in @('Microsoft.WindowsTerminal_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe')) {
+            $stateDir = Join-Path $env:LOCALAPPDATA "Packages\$family\LocalState"
+            New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+            $settingsPath = Join-Path $stateDir 'settings.json'
+
+            $settings = $null
+            if (Test-Path $settingsPath) {
+              try {
+                $settings = Get-Content -Path $settingsPath -Raw | ConvertFrom-Json
+              } catch {
+                Write-Warning "Could not parse $settingsPath; leaving it unchanged. $($_.Exception.Message)"
+                continue
+              }
+            }
+            if (-not $settings) { $settings = [pscustomobject]@{} }
+            if (-not $settings.profiles) {
+              $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults) {
+              $settings.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults.font) {
+              $settings.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{})
+            }
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name face -Value $fontName -Force
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name size -Value 18 -Force
+
+            $json = $settings | ConvertTo-Json -Depth 32
+            [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Windows Terminal font configured: $settingsPath"
+          }
+
+      - name: Try to install Process Hacker (optional)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $installer = Join-Path $env:RUNNER_TEMP 'processhacker-2.39-setup.exe'
+            $downloadUrl = 'https://sourceforge.net/projects/processhacker/files/processhacker2/processhacker-2.39-setup.exe'
+
+            Write-Host 'Downloading optional Process Hacker 2.39 utility...'
+            Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing
+            if (-not (Test-Path $installer)) {
+              throw 'The installer was not downloaded.'
+            }
+
+            $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait -PassThru
+            if ($install.ExitCode -ne 0) {
+              Write-Warning "Process Hacker installer returned exit code $($install.ExitCode); continuing without treating this as a workflow failure."
+            }
+
+            $exe = Join-Path $env:ProgramFiles 'Process Hacker 2\ProcessHacker.exe'
+            if (-not (Test-Path $exe)) {
+              $exe = Get-ChildItem -Path $env:ProgramFiles -Filter 'ProcessHacker.exe' -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+
+            if (-not $exe -or -not (Test-Path $exe)) {
+              Write-Warning 'Process Hacker executable was not found. Skipping its startup shortcut.'
+            } else {
+              $startup = [Environment]::GetFolderPath('Startup')
+              $shortcutPath = Join-Path $startup 'Process Hacker.lnk'
+              $shell = New-Object -ComObject WScript.Shell
+              $shortcut = $shell.CreateShortcut($shortcutPath)
+              $shortcut.TargetPath = $exe
+              $shortcut.WorkingDirectory = Split-Path -Parent $exe
+              $shortcut.Save()
+              Start-Process -FilePath $exe
+              Write-Host "Process Hacker available: $exe"
+              Write-Host "Startup shortcut: $shortcutPath"
+            }
+          } catch {
+            Write-Warning "Optional Process Hacker setup failed; continuing with the desktop setup. $($_.Exception.Message)"
+          }
+          Write-Host 'Continuing with the desktop session.'
+          
+      - name: Keep Windows Server desktop available for the full job window
+        shell: powershell
+        run: |
+          $deadline = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START_UNIX).AddHours(6)
+          while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $remaining = ($deadline - [DateTimeOffset]::UtcNow).TotalSeconds
+            Start-Sleep -Seconds ([int][Math]::Max(1, [Math]::Min(60, $remaining)))
+          }
+
+      - name: Remove RDP firewall rule
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule) {
+            throw "Tailscale did not return a valid IPv4 address: $ip"
+          }
+          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8
+
+          # This runner is ephemeral. Relax only its local password-complexity
+          # requirement so the existing VNC_PASSWORD can also be the Windows
+          # login password. No new secret is introduced.
+          $securityTemplate = Join-Path $env:RUNNER_TEMP 'rdp-local-security.inf'
+          $securityDatabase = Join-Path $env:RUNNER_TEMP 'rdp-local-security.sdb'
+          & secedit.exe /export /cfg $securityTemplate /areas SECURITYPOLICY
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $securityTemplate)) {
+            throw 'Could not export the runner local security policy.'
+          }
+
+          $policyLines = @(Get-Content -LiteralPath $securityTemplate)
+          $systemAccessIndex = [Array]::IndexOf($policyLines, '[System Access]')
+          if ($systemAccessIndex -lt 0) {
+            throw 'The exported security template has no [System Access] section.'
+          }
+          $complexityIndex = -1
+          for ($i = $systemAccessIndex + 1; $i -lt $policyLines.Count; $i++) {
+            if ($policyLines[$i] -match '^\s*\[') { break }
+            if ($policyLines[$i] -match '^\s*PasswordComplexity\s*=') {
+              $complexityIndex = $i
+              break
+            }
+          }
+          if ($complexityIndex -ge 0) {
+            $policyLines[$complexityIndex] = 'PasswordComplexity = 0'
+          } else {
+            $policyLines = @($policyLines[0..$systemAccessIndex]) + 'PasswordComplexity = 0' + @($policyLines[($systemAccessIndex + 1)..($policyLines.Count - 1)])
+          }
+          Set-Content -LiteralPath $securityTemplate -Value $policyLines -Encoding Unicode
+          & secedit.exe /configure /db $securityDatabase /cfg $securityTemplate /overwrite /areas SECURITYPOLICY /quiet
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not relax local password complexity on this ephemeral runner.'
+          }
+
+          $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $securePassword
+          Write-Host 'Set runneradmin password from the existing VNC_PASSWORD secret; no additional password secret is used.'
+
+          $user = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
+          $rdpUsers = Get-LocalGroup -SID 'S-1-5-32-555' -ErrorAction Stop
+          $membership = Get-LocalGroupMember -Group $rdpUsers -ErrorAction SilentlyContinue |
+            Where-Object { $_.SID -and $_.SID.Value -eq $user.SID.Value }
+          if (-not $membership) {
+            Add-LocalGroupMember -Group $rdpUsers -Member $user
+          }
+
+          $terminalServer = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          Set-ItemProperty -Path $terminalServer -Name fDenyTSConnections -Type DWord -Value 0
+          Set-ItemProperty -Path $rdpTcp -Name UserAuthentication -Type DWord -Value 1
+
+          $clipboardPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $clipboardPolicy -Force | Out-Null
+          Set-ItemProperty -Path $clipboardPolicy -Name fDisableClip -Type DWord -Value 0
+
+          Set-Service -Name 'TermService' -StartupType Automatic
+          Start-Service -Name 'TermService'
+          (Get-Service -Name 'TermService').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+          # Disable broad built-in rules; allow RDP only over the private tailnet.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $listener = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while (-not $listener -and [DateTime]::UtcNow -lt $deadline) {
+            $listener = Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $listener) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $listener) {
+            throw 'Remote Desktop did not start listening on TCP 3389.'
+          }
+
+          @(
+            '## Windows Remote Desktop is ready'
+            ''
+            "- Connect with mstsc.exe to: $ip"
+            '- Username: .\runneradmin'
+            '- Password: the same full VNC_PASSWORD repository secret.'
+            '- In Remote Desktop Connection: Local Resources > Clipboard must be checked.'
+            '- RDP firewall access is restricted to the private Tailscale IPv4 range.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
 
@@ -485,10 +701,9 @@ jobs:
             Start-Sleep -Seconds ([int][Math]::Max(1, [Math]::Min(60, $remaining)))
           }
 
-      - name: Stop VNC service and remove firewall rule
+      - name: Remove RDP firewall rule
         if: always()
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          Stop-Service -Name 'tvnserver' -Force -ErrorAction SilentlyContinue
-          Get-NetFirewallRule -DisplayName 'GitHub runner TightVNC over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
