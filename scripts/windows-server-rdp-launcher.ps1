@@ -287,17 +287,6 @@ while ((Get-Date) -lt $Deadline -and -not $RdpReady) {
 Assert-WorkflowActive
 if (-not $RdpReady) { throw 'RDP port 3389 did not become available before the timeout.' }
 
-Write-Host 'Waiting for runner Shared folder on TCP 445...'
-$SmbReady = $false
-$Deadline = (Get-Date).AddMinutes($SmbTimeoutMinutes)
-while ((Get-Date) -lt $Deadline -and -not $SmbReady) {
-    Assert-WorkflowActive
-    $SmbReady = Test-TcpPort -Address $RemoteIp -Port 445
-    if (-not $SmbReady) { Start-Sleep -Seconds 2 }
-}
-Assert-WorkflowActive
-if (-not $SmbReady) { throw 'SMB port 445 did not become available. The runner Shared folder was not ready.' }
-
 # ============================================================
 # SAVE CREDENTIAL AND LAUNCH RDP IMMEDIATELY
 # ============================================================
@@ -358,6 +347,17 @@ $SharePath = "\\$RemoteIp\Shared"
 Write-Host "Mapping $SharePath to $DriveRoot..."
 
 try {
+    Write-Host 'Waiting briefly for the optional Shared folder service on TCP 445...'
+    $SmbReady = $false
+    $Deadline = (Get-Date).AddMinutes($SmbTimeoutMinutes)
+    while ((Get-Date) -lt $Deadline -and -not $SmbReady) {
+        $SmbReady = Test-TcpPort -Address $RemoteIp -Port 445
+        if (-not $SmbReady) { Start-Sleep -Seconds 2 }
+    }
+    if (-not $SmbReady) {
+        throw 'SMB port 445 did not become available before the timeout.'
+    }
+
 $ExistingMapping = Get-SmbMapping -LocalPath $DriveMap -ErrorAction SilentlyContinue
 if ($ExistingMapping) {
     if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.64\.|github-winserver-)') {
