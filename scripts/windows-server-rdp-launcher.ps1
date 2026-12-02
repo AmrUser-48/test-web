@@ -102,8 +102,12 @@ public static class RdpCredentialStore
         }
         finally
         {
-            Array.Clear(blob, 0, blob.Length);
-            if (buffer != IntPtr.Zero) Marshal.ZeroFreeHGlobal(buffer);
+            if (buffer != IntPtr.Zero)
+            {
+                Array.Clear(blob, 0, blob.Length);
+                Marshal.Copy(blob, 0, buffer, blob.Length);
+                Marshal.FreeHGlobal(buffer);
+            }
         }
     }
 }
