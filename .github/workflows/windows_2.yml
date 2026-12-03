@@ -65,6 +65,17 @@ jobs:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           hostname: github-winserver-${{ github.run_id }}
 
+      - name: Preserve system DNS for GitHub and Tailscale reliability
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tailscale = Get-Command tailscale -ErrorAction Stop
+          & $tailscale.Source set --accept-dns=false
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not disable Tailscale DNS on this runner.'
+          }
+          Write-Host 'Tailscale DNS disabled on this runner; using the system resolver.'
+
       - name: Enable Remote Desktop using the existing VNC password
         shell: powershell
         run: |
