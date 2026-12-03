@@ -2,18 +2,6 @@ name: windows_2
 
 on:
   workflow_dispatch:
-    inputs:
-      session_minutes:
-        description: How long to keep the Windows desktop available
-        required: true
-        type: choice
-        options:
-          - "30"
-          - "60"
-          - "180"
-          - "300"
-          - "350"
-        default: "350"
 
 permissions:
   contents: read
@@ -34,7 +22,6 @@ jobs:
     env:
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-      SESSION_MINUTES: ${{ inputs.session_minutes || '350' }}
 
     steps:
       - name: Validate secrets and record the desktop deadline
@@ -50,12 +37,8 @@ jobs:
           if ($env:VNC_PASSWORD -match '[\s"]') {
             throw 'VNC_PASSWORD cannot contain spaces or double quotes.'
           }
-          $minutes = 0
-          if (-not [int]::TryParse($env:SESSION_MINUTES, [ref]$minutes) -or $minutes -lt 1 -or $minutes -gt 350) {
-            throw 'SESSION_MINUTES must be an integer between 1 and 350.'
-          }
           Write-Output "::add-mask::$($env:VNC_PASSWORD)"
-          $deadline = [DateTimeOffset]::UtcNow.AddMinutes($minutes).ToUnixTimeSeconds()
+          $deadline = [DateTimeOffset]::UtcNow.AddMinutes(360).ToUnixTimeSeconds()
           "DESKTOP_DEADLINE_UNIX=$deadline" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Desktop deadline: $([DateTimeOffset]::FromUnixTimeSeconds($deadline).ToString('u')) (UTC)"
 
