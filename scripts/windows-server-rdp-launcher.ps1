@@ -6,8 +6,9 @@ $GitHubToken = 'PASTE_GITHUB_TOKEN'
 $RdpPassword = 'PASTE_VNC_PASSWORD'
 
 $Repository = 'AmrUser-48/test-web'
-$Workflow   = 'windows-server-vnc.yml'
-$Branch     = 'main'
+$Workflow   = 'windows_2.yml'
+# Branch must exist on GitHub before dispatch (push it first).
+$Branch     = 'winrun'
 
 # Must match "hostname:" in the workflow. Fixed so the RDP credential target
 # (TERMSRV/<name>) stays the same across runs instead of following the IP.
@@ -188,6 +189,14 @@ function Find-Executable {
 
 Write-Host 'Checking GitHub access...'
 Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers $Headers -Method Get | Out-Null
+
+# workflow_dispatch can only target a ref that exists on GitHub.
+$BranchRef = [uri]::EscapeDataString($Branch)
+try {
+    Invoke-RestMethod -Uri "$Api/git/ref/heads/$BranchRef" -Headers $Headers -Method Get | Out-Null
+} catch {
+    throw "Branch '$Branch' does not exist on GitHub. Push it first: git push -u origin $Branch"
+}
 
 $Tailscale = Find-Executable @(
     "$env:ProgramFiles\Tailscale\tailscale.exe",
