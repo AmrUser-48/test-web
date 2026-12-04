@@ -256,7 +256,9 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
         $Status = ($StatusText -join [Environment]::NewLine) | ConvertFrom-Json
         foreach ($Peer in $Status.Peer.PSObject.Properties) {
             $Device = $Peer.Value
-            if ($Device.HostName -eq $HostName -or $Device.DNSName -like "$HostName.*") {
+            # Also accept win-runner-1, win-runner-2, ... which Tailscale assigns
+            # when a non-ephemeral key leaves the old node holding the name.
+            if ($Device.HostName -like "$HostName*" -or $Device.DNSName -like "$HostName.*") {
                 if ($Device.Online -and @($Device.TailscaleIPs).Count -gt 0) {
                     $RemoteIp = [string]$Device.TailscaleIPs[0]
                     $RemoteHost = ([string]$Device.DNSName).TrimEnd('.')
@@ -406,6 +408,9 @@ $SmbMapped = $false
 
 Write-Host "Mapping $SharePath to $DriveRoot..."
 
+if (-not $HasRdpPassword) {
+    Write-Host 'Skipping Shared folder mapping: no RdpPassword set (credential-reuse mode).'
+} else {
 try {
     Write-Host 'Waiting briefly for the optional Shared folder service on TCP 445...'
     $SmbReady = $false
@@ -420,7 +425,7 @@ try {
 
 $ExistingMapping = Get-SmbMapping -LocalPath $DriveMap -ErrorAction SilentlyContinue
 if ($ExistingMapping) {
-    if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.64\.|github-winserver-)') {
+    if ($ExistingMapping.RemotePath -notmatch '^\\\\(?:100\.|win-runner|github-winserver-)') {
         throw "Drive $DriveRoot is already mapped to $($ExistingMapping.RemotePath). Change SharedDriveLetter or remove that mapping first."
     }
     Remove-SmbMapping -LocalPath $DriveMap -Force -UpdateProfile -ErrorAction Stop
@@ -444,6 +449,7 @@ Write-Host "Runner Shared folder mapped to $DriveRoot."
 } catch {
     Write-Warning "RDP is running, but the Shared folder could not be mapped: $($_.Exception.Message)"
     Write-Warning "You can still connect to the runner using the RDP window."
+}
 }
 
 Write-Host ''
