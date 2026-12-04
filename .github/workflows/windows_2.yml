@@ -46,7 +46,10 @@ jobs:
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          hostname: github-winserver-${{ github.run_id }}
+          # Fixed name keeps TERMSRV/win-runner stable, so RDP saves the password
+          # once. TAILSCALE_AUTHKEY must be an ephemeral key, otherwise an offline
+          # node keeps this name and the next runner becomes win-runner-1.
+          hostname: win-runner
 
       - name: Preserve system DNS for GitHub and Tailscale reliability
         shell: powershell
@@ -287,6 +290,38 @@ jobs:
           Start-Process -FilePath $desktopTheme
           Start-Sleep -Seconds 3
           Write-Host "Applied theme: $desktopTheme"
+
+      - name: Configure taskbar (captured from the working desktop)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          New-Item -Path $advanced -Force | Out-Null
+          # Captured from the working runneradmin desktop session:
+          Set-ItemProperty -Path $advanced -Name TaskbarSmallIcons -Type DWord -Value 1
+          Set-ItemProperty -Path $advanced -Name TaskbarGlomLevel -Type DWord -Value 2   # never combine
+          Set-ItemProperty -Path $advanced -Name TaskbarAnimations -Type DWord -Value 0
+          Set-ItemProperty -Path $advanced -Name ShowCortanaButton -Type DWord -Value 1
+          Set-ItemProperty -Path $advanced -Name ShowSecondsInSystemClock -Type DWord -Value 0
+
+          # Position and auto-hide live in the StuckRects3 binary blob. Keep the
+          # existing geometry and only force: bottom edge, auto-hide off.
+          $stuck = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'
+          New-Item -Path $stuck -Force | Out-Null
+          $settings = (Get-ItemProperty -Path $stuck -Name Settings -ErrorAction SilentlyContinue).Settings
+          if ($null -eq $settings -or $settings.Length -lt 16) {
+            $settings = [byte[]]::new(48)
+            $settings[0] = 0x30
+            $settings[4] = 0xFE; $settings[5] = 0xFF; $settings[6] = 0xFF; $settings[7] = 0xFF
+          }
+          $settings[8]  = [byte]($settings[8] -band 0xFE)   # auto-hide OFF
+          $settings[12] = 3                                  # 3 = bottom edge
+          Set-ItemProperty -Path $stuck -Name Settings -Type Binary -Value $settings
+
+          # Explorer reads these at sign-in; restart it if a desktop is already up.
+          Get-Process -Name explorer -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
+          Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
 
       - name: Set cmd and console fonts
         shell: powershell

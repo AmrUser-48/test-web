@@ -9,6 +9,10 @@ $Repository = 'AmrUser-48/test-web'
 $Workflow   = 'windows-server-vnc.yml'
 $Branch     = 'main'
 
+# Must match "hostname:" in the workflow. Fixed so the RDP credential target
+# (TERMSRV/<name>) stays the same across runs instead of following the IP.
+$StableHostName = 'win-runner'
+
 $DesktopWidth  = 1024
 $DesktopHeight = 768
 $ColorDepth    = 16
@@ -25,8 +29,11 @@ $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($GitHubToken) -or $GitHubToken -like 'PASTE_*') {
     throw 'Set GitHubToken at the top of this script.'
 }
-if ([string]::IsNullOrWhiteSpace($RdpPassword) -or $RdpPassword -like 'PASTE_*') {
-    throw 'Set RdpPassword at the top of this script.'
+# The RDP password is optional. When omitted, the script uses the credential
+# already saved for the stable hostname (connect once and tick "Remember me").
+$HasRdpPassword = -not [string]::IsNullOrWhiteSpace($RdpPassword) -and $RdpPassword -notlike 'PASTE_*'
+if (-not $HasRdpPassword) {
+    Write-Host 'No RdpPassword set; using the credential saved for the stable hostname.'
 }
 if ($SharedDriveLetter -notmatch '^[A-Z]$') {
     throw 'SharedDriveLetter must be one drive letter, A-Z.'
@@ -220,7 +227,7 @@ while ((Get-Date) -lt $Deadline -and -not $Run) {
 if (-not $Run) { throw 'Could not identify the newly started workflow run.' }
 
 $RunId = [string]$Run.id
-$HostName = "github-winserver-$RunId"
+$HostName = $StableHostName
 Write-Host "Workflow run: $RunId"
 Write-Host "Waiting for Tailscale device: $HostName"
 Assert-WorkflowActive
@@ -230,6 +237,7 @@ Assert-WorkflowActive
 # ============================================================
 
 $RemoteIp = $null
+$RemoteHost = $null
 $Deadline = (Get-Date).AddMinutes($TailscaleTimeoutMinutes)
 while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
     Assert-WorkflowActive
@@ -242,6 +250,8 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
             if ($Device.HostName -eq $HostName -or $Device.DNSName -like "$HostName.*") {
                 if ($Device.Online -and @($Device.TailscaleIPs).Count -gt 0) {
                     $RemoteIp = [string]$Device.TailscaleIPs[0]
+                    $RemoteHost = ([string]$Device.DNSName).TrimEnd('.')
+                    if ([string]::IsNullOrWhiteSpace($RemoteHost)) { $RemoteHost = [string]$Device.HostName }
                     break
                 }
             }
@@ -252,7 +262,8 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
 }
 Assert-WorkflowActive
 if (-not $RemoteIp) { throw 'Timed out waiting for the Windows runner in Tailscale.' }
-Write-Host "Runner found at $RemoteIp."
+if ([string]::IsNullOrWhiteSpace($RemoteHost)) { $RemoteHost = $HostName }
+Write-Host "Runner found at $RemoteIp ($RemoteHost)."
 
 # ============================================================
 # TCP READINESS
@@ -292,16 +303,59 @@ if (-not $RdpReady) { throw 'RDP port 3389 did not become available before the t
 # ============================================================
 
 $RdpUsername = '.\runneradmin'
-try {
-    [RdpCredentialStore]::Save("TERMSRV/$RemoteIp", $RdpUsername, $RdpPassword)
-    Write-Host 'RDP credentials saved in Windows Credential Manager.'
-} catch {
-    Write-Warning "Could not save RDP credentials; Remote Desktop may prompt for the password. $($_.Exception.Message)"
+$CredTarget  = "TERMSRV/$RemoteHost"
+
+# Some client policies make Windows ignore saved RDP passwords entirely.
+foreach ($PolicyRoot in @(
+    'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services',
+    'HKCU:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+)) {
+    $Policy = Get-ItemProperty -Path $PolicyRoot -Name DisablePasswordSaving -ErrorAction SilentlyContinue
+    if ($Policy -and $Policy.DisablePasswordSaving -eq 1) {
+        Write-Warning "$PolicyRoot has DisablePasswordSaving=1; saved RDP credentials will be ignored."
+    }
+}
+if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation' -Name RestrictCredentialsDelegation -ErrorAction SilentlyContinue).RestrictCredentialsDelegation -eq 1) {
+    $AllowSaved = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation' -Name AllowSavedCredentials -ErrorAction SilentlyContinue).AllowSavedCredentials
+    if ($AllowSaved -ne 1) {
+        Write-Warning 'Credential delegation policy is on and saved credentials are not allowed; RDP will prompt for the password.'
+    }
+}
+
+if ($HasRdpPassword) {
+    # mstsc looks up a Domain credential (cmdkey /add). A Generic credential is not
+    # always used, which is why the password prompt kept appearing. Store Domain first.
+    # The target is the stable hostname, so this normally only changes the first time
+    # or when the password changes.
+    $CredSaved = $false
+    cmdkey.exe /delete:$CredTarget 2>$null | Out-Null
+    foreach ($CredKind in @('/add', '/generic')) {
+        $CmdKeyOutput = cmdkey.exe "$($CredKind):$CredTarget" /user:$RdpUsername /pass:$RdpPassword 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0) { $CredSaved = $true; break }
+        Write-Warning ("cmdkey {0} failed: {1}" -f $CredKind, $CmdKeyOutput.Trim())
+    }
+    if (-not $CredSaved) {
+        try {
+            [RdpCredentialStore]::Save($CredTarget, $RdpUsername, $RdpPassword)
+            $CredSaved = $true
+            Write-Warning 'Saved credential via CredWrite fallback (Generic type).'
+        } catch {
+            Write-Warning "Could not save RDP credentials; Remote Desktop may prompt for the password. $($_.Exception.Message)"
+        }
+    }
+    if ($CredSaved) { Write-Host "RDP credential saved for $CredTarget (user $RdpUsername)." }
+} else {
+    Write-Host "No RdpPassword supplied; reusing the saved credential for $CredTarget."
+}
+
+# Verify the entry mstsc will look up actually exists.
+if ((cmdkey.exe /list:$CredTarget 2>&1 | Out-String) -notmatch [regex]::Escape($CredTarget)) {
+    Write-Warning "No saved credential for $CredTarget. Set RdpPassword once, or connect once and tick 'Remember me'."
 }
 
 $RdpFile = Join-Path $env:TEMP "github-runner-$RunId.rdp"
 $RdpSettings = @(
-    "full address:s:$RemoteIp"
+    "full address:s:$RemoteHost"
     "username:s:$RdpUsername"
     'screen mode id:i:1'
     "desktopwidth:i:$DesktopWidth"
@@ -311,8 +365,8 @@ $RdpSettings = @(
     'span monitors:i:0'
     'smart sizing:i:0'
     'prompt for credentials:i:0'
-    'promptcredentialonce:i:1'
-    'authentication level:i:2'
+    'promptcredentialonce:i:0'
+    'authentication level:i:0'
     'enablecredsspsupport:i:1'
     'redirectclipboard:i:1'
     'redirectprinters:i:0'
@@ -338,7 +392,7 @@ Start-Process -FilePath $Mstsc -ArgumentList ('"' + $RdpFile + '"')
 $DriveName = $SharedDriveLetter
 $DriveMap = $DriveName + ':'
 $DriveRoot = $DriveMap + '\'
-$SharePath = "\\$RemoteIp\Shared"
+$SharePath = "\\$RemoteHost\Shared"
 $SmbMapped = $false
 
 Write-Host "Mapping $SharePath to $DriveRoot..."
