@@ -346,6 +346,33 @@ jobs:
           Set-ItemProperty -Path $stuck -Name Settings -Type Binary -Value $settings
 
           # Explorer reads these at sign-in; restart it if a desktop is already up.
+          # Recreate the shortcut paths referenced by the captured Taskband binary data.
+          $pinFolder = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+          New-Item -ItemType Directory -Path $pinFolder -Force | Out-Null
+          $shell = New-Object -ComObject WScript.Shell
+          $explorerLink = $shell.CreateShortcut((Join-Path $pinFolder 'File Explorer.lnk'))
+          $explorerLink.TargetPath = Join-Path $env:WINDIR 'explorer.exe'
+          $explorerLink.IconLocation = (Join-Path $env:WINDIR 'explorer.exe') + ',0'
+          $explorerLink.Save()
+          $chromeCandidates = @(
+            (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
+          )
+          $chromeExe = $chromeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($chromeExe) {
+            $chromeLink = $shell.CreateShortcut((Join-Path $pinFolder 'Google Chrome.lnk'))
+            $chromeLink.TargetPath = $chromeExe
+            $chromeLink.IconLocation = $chromeExe + ',0'
+            $chromeLink.Save()
+          } else {
+            Write-Warning 'Chrome was not found; its captured taskbar pin may not resolve.'
+          }
+          $taskbandReg = Join-Path $env:GITHUB_WORKSPACE '.github\runner\Taskband.reg'
+          & reg.exe import $taskbandReg
+          if ($LASTEXITCODE -ne 0) { throw "Taskband registry import failed: exit code $LASTEXITCODE" }
+          Write-Host 'Imported captured Taskband pin layout.'
+
           Get-Process -Name explorer -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
           Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
 
