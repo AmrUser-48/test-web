@@ -35,6 +35,10 @@ jobs:
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       OPENCODE_HOSTNAME: win-opencode
       OPENCODE_PORT: '28895'
+      # Fixed server password so the GEMMA client is configured once. Falls
+      # back to VNC_PASSWORD (already used by the desktop workflows) and then
+      # to a random password printed in the job summary.
+      OPENCODE_SERVER_PASSWORD: ${{ secrets.OPENCODE_SERVER_PASSWORD || secrets.VNC_PASSWORD }}
     steps:
       - name: Validate secrets
         run: |
@@ -67,10 +71,14 @@ jobs:
           nohup opencode serve --hostname "$ts_ip" --port "$OPENCODE_PORT" --print-logs > "$log" 2>&1 &
           echo $! > "$RUNNER_TEMP/opencode.pid"
 
-          password=""
+          password="${OPENCODE_SERVER_PASSWORD:-}"
           for _ in $(seq 1 60); do
-            password="$(sed -n 's/.*server password \([^ ]*\).*/\1/p' "$log" | head -n1)"
-            [ -n "$password" ] && break
+            if [ -z "$password" ]; then
+              password="$(sed -n 's/.*server password \([^ ]*\).*/\1/p' "$log" | head -n1)"
+            fi
+            if [ -n "$password" ] && grep -q 'server listening on' "$log"; then
+              break
+            fi
             sleep 1
           done
           if [ -z "$password" ]; then
@@ -80,27 +88,38 @@ jobs:
           fi
 
           url="http://$OPENCODE_HOSTNAME:$OPENCODE_PORT"
-          echo "OPENCODE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "GEMMA_OPENCODE_PASSWORD=$password" >> "$GITHUB_ENV"
           echo "OPENCODE_URL=$url" >> "$GITHUB_ENV"
           {
             echo "## OpenCode server ready"
             echo ""
             echo "- URL: \`$url\`"
-            echo "- Password: \`$password\`"
-            echo ""
-            echo "On the GEMMA machine:"
-            echo ""
-            echo '```powershell'
-            echo "\$env:OPENCODE_SERVER_URL = '$url'"
-            echo "\$env:OPENCODE_SERVER_PASSWORD = '$password'"
-            echo '```'
+            if [ -n "$OPENCODE_SERVER_PASSWORD" ]; then
+              echo "- Password: your repository secret (OPENCODE_SERVER_PASSWORD, or VNC_PASSWORD when that is not set)"
+              echo ""
+              echo "On the GEMMA machine:"
+              echo ""
+              echo '```powershell'
+              echo "\$env:OPENCODE_SERVER_URL = '$url'"
+              echo "\$env:OPENCODE_SERVER_PASSWORD = '<the same secret value>'"
+              echo '```'
+            else
+              echo "- Password: \`$password\`"
+              echo ""
+              echo "On the GEMMA machine:"
+              echo ""
+              echo '```powershell'
+              echo "\$env:OPENCODE_SERVER_URL = '$url'"
+              echo "\$env:OPENCODE_SERVER_PASSWORD = '$password'"
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "Server listening on $ts_ip:$OPENCODE_PORT; client URL $url."
 
       - name: Verify the API answers
         run: |
           set -euo pipefail
-          b64="$(printf 'opencode:%s' "$OPENCODE_PASSWORD" | base64 -w0)"
+          b64="$(printf 'opencode:%s' "$GEMMA_OPENCODE_PASSWORD" | base64 -w0)"
           curl -fsS -H "Authorization: Basic $b64" "http://$(tailscale ip -4 | head -n1):$OPENCODE_PORT/api/model" > /dev/null
           echo "OpenCode API answered on $OPENCODE_URL."
 
