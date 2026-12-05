@@ -378,7 +378,6 @@ jobs:
               try { $gzip.CopyTo($outputStream) } finally { $outputStream.Dispose() }
             } finally { $gzip.Dispose() }
           } finally { $inputStream.Dispose() }
-          $taskbandReg = Join-Path $env:GITHUB_WORKSPACE '.github\runner\Taskband.reg'
           & reg.exe import $taskbandReg
           if ($LASTEXITCODE -ne 0) { throw "Taskband registry import failed: exit code $LASTEXITCODE" }
           Write-Host 'Imported captured Taskband pin layout.'
