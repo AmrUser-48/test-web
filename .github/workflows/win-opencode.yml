@@ -1,0 +1,121 @@
+name: win-opencode
+
+# Starts an OpenCode server on a GitHub-hosted runner, joins it to Tailscale
+# under a fixed name, and keeps it online so a GEMMA client on the tailnet
+# (for example Windows 7 PowerShell 5.1) can use OpenCode's free models.
+#
+# There is no GUI, VNC, RDP or SMB share here: only the OpenCode HTTP API is
+# exposed, bound to the Tailscale interface and protected by the server
+# password. Linux starts faster than a Windows runner and needs no desktop.
+#
+# The free-model quota is tied to the runner's public IP, so a new runner
+# instance (usually a new IP) normally resets it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes to keep the OpenCode server online
+        required: false
+        default: '330'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-opencode
+  cancel-in-progress: true
+
+jobs:
+  opencode-server:
+    name: OpenCode server on Tailscale
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      OPENCODE_HOSTNAME: win-opencode
+      OPENCODE_PORT: '28895'
+    steps:
+      - name: Validate secrets
+        run: |
+          if [ -z "$TAILSCALE_AUTHKEY" ]; then
+            echo "::error::Set repository secret TAILSCALE_AUTHKEY."
+            exit 1
+          fi
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          # Ephemeral key: win-opencode is freed when the job ends and the
+          # next run can reuse the same name.
+          hostname: win-opencode
+
+      - name: Install OpenCode CLI
+        run: |
+          set -euo pipefail
+          npm install -g @opencode/cli@latest --no-fund --no-audit
+          opencode --version
+
+      - name: Start OpenCode server
+        run: |
+          set -euo pipefail
+          ts_ip="$(tailscale ip -4 | head -n1)"
+          echo "Tailscale address: $ts_ip"
+
+          log="$RUNNER_TEMP/opencode.log"
+          nohup opencode serve --hostname "$ts_ip" --port "$OPENCODE_PORT" --print-logs > "$log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/opencode.pid"
+
+          password=""
+          for _ in $(seq 1 60); do
+            password="$(sed -n 's/.*server password \([^ ]*\).*/\1/p' "$log" | head -n1)"
+            [ -n "$password" ] && break
+            sleep 1
+          done
+          if [ -z "$password" ]; then
+            echo "::error::OpenCode server did not start."
+            cat "$log"
+            exit 1
+          fi
+
+          url="http://$OPENCODE_HOSTNAME:$OPENCODE_PORT"
+          echo "OPENCODE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "OPENCODE_URL=$url" >> "$GITHUB_ENV"
+          {
+            echo "## OpenCode server ready"
+            echo ""
+            echo "- URL: \`$url\`"
+            echo "- Password: \`$password\`"
+            echo ""
+            echo "On the GEMMA machine:"
+            echo ""
+            echo '```powershell'
+            echo "\$env:OPENCODE_SERVER_URL = '$url'"
+            echo "\$env:OPENCODE_SERVER_PASSWORD = '$password'"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Server listening on $ts_ip:$OPENCODE_PORT; client URL $url."
+
+      - name: Verify the API answers
+        run: |
+          set -euo pipefail
+          b64="$(printf 'opencode:%s' "$OPENCODE_PASSWORD" | base64 -w0)"
+          curl -fsS -H "Authorization: Basic $b64" "http://$(tailscale ip -4 | head -n1):$OPENCODE_PORT/api/model" > /dev/null
+          echo "OpenCode API answered on $OPENCODE_URL."
+
+      - name: Keep the server online
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          set -euo pipefail
+          minutes="${MINUTES:-330}"
+          echo "Keeping the server online for $minutes minutes."
+          sleep "$(( minutes * 60 ))"
+
+      - name: Stop the server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/opencode.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/opencode.pid")" 2>/dev/null || true
+          fi
