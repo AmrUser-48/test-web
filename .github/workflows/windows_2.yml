@@ -322,6 +322,43 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
+          # Ensure the two shortcut targets referenced by Taskband.reg exist.
+          $pinFolder = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+          New-Item -ItemType Directory -Path $pinFolder -Force | Out-Null
+          $shell = New-Object -ComObject WScript.Shell
+
+          $explorerLink = $shell.CreateShortcut((Join-Path $pinFolder 'File Explorer.lnk'))
+          $explorerLink.TargetPath = Join-Path $env:WINDIR 'explorer.exe'
+          $explorerLink.IconLocation = (Join-Path $env:WINDIR 'explorer.exe') + ',0'
+          $explorerLink.Save()
+
+          $chromeCandidates = @(
+            (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path $env:ProgramFiles(x86) 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
+          )
+          $chromeExe = $chromeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($chromeExe) {
+            $chromeLink = $shell.CreateShortcut((Join-Path $pinFolder 'Google Chrome.lnk'))
+            $chromeLink.TargetPath = $chromeExe
+            $chromeLink.IconLocation = $chromeExe + ',0'
+            $chromeLink.Save()
+          } else {
+            Write-Warning 'Chrome executable was not found; Taskband will still be imported, but its Chrome pin may not resolve.'
+          }
+
+          $taskbandReg = Join-Path $env:GITHUB_WORKSPACE '.github\runner\Taskband.reg'
+          if (Test-Path -LiteralPath $taskbandReg) {
+            & reg.exe import $taskbandReg
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Taskband registry import failed with exit code $LASTEXITCODE."
+            } else {
+              Write-Host 'Imported Taskband pin layout.'
+            }
+          } else {
+            Write-Warning "Taskband registry file not found: $taskbandReg"
+          }
+
           $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
           New-Item -Path $advanced -Force | Out-Null
           # Captured from the working runneradmin desktop session:
