@@ -82,11 +82,22 @@ jobs:
           url="http://$OPENCODE_HOSTNAME:$OPENCODE_PORT"
           echo "OPENCODE_PASSWORD=$password" >> "$GITHUB_ENV"
           echo "OPENCODE_URL=$url" >> "$GITHUB_ENV"
+
+          # Publish the endpoint for GEMMA so it can pick up this run's
+          # password automatically. The tailnet is the trust boundary: any
+          # device on it can read this file, so keep the port tailnet-only.
+          endpoint_dir="$RUNNER_TEMP/gemma-endpoint"
+          mkdir -p "$endpoint_dir"
+          printf '{"url":"%s","password":"%s"}\n' "$url" "$password" > "$endpoint_dir/service.json"
+          nohup python3 -m http.server 28896 --bind "$ts_ip" --directory "$endpoint_dir" > "$RUNNER_TEMP/password-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/password-server.pid"
+
           {
             echo "## OpenCode server ready"
             echo ""
             echo "- URL: \`$url\`"
             echo "- Password: \`$password\`"
+            echo "- GEMMA password endpoint: \`http://$OPENCODE_HOSTNAME:28896/service.json\`"
             echo ""
             echo "On the GEMMA machine:"
             echo ""
@@ -118,4 +129,7 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/opencode.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/opencode.pid")" 2>/dev/null || true
+          fi
+          if [ -f "$RUNNER_TEMP/password-server.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/password-server.pid")" 2>/dev/null || true
           fi
