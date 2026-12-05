@@ -1,5 +1,6 @@
 name: win_11
 # Copy of windows_2 with its own concurrency group.
+# Runs on the Windows Server 2025 hosted image.
 # Windows 11 note: GitHub-hosted Windows runners are Windows Server images;
 # windows-latest currently maps to Windows Server 2025, which shares the
 # Windows 11 codebase. The only literal Windows 11 hosted image is
@@ -24,8 +25,8 @@ concurrency:
 
 jobs:
   windows-desktop:
-    name: Start Windows desktop (win_11)
-    runs-on: windows-latest
+    name: Start Windows Server 2025 desktop (win_11)
+    runs-on: windows-2025
     timeout-minutes: 360
     env:
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
