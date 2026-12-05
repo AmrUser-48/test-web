@@ -1,0 +1,493 @@
+name: win_11
+# Copy of windows_2 with its own concurrency group.
+# Runs on the Windows Server 2025 hosted image.
+# Windows 11 note: GitHub-hosted Windows runners are Windows Server images;
+# windows-latest currently maps to Windows Server 2025, which shares the
+# Windows 11 codebase. The only literal Windows 11 hosted image is
+# windows-11-arm (ARM64), where this x64 desktop stack (VNC, WinFsp/rclone,
+# themes) would not work reliably. For a real Windows 11 desktop, use a
+# self-hosted Windows 11 runner, for example:
+#   runs-on: [self-hosted, Windows, X64]
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: powershell
+
+concurrency:
+  group: windows-11
+  cancel-in-progress: true
+
+jobs:
+  windows-desktop:
+    name: Start Windows Server 2025 desktop (win_11)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+
+    steps:
+      - name: Validate secrets and record the desktop deadline
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw 'Set repository secret TAILSCALE_AUTHKEY.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD) -or $env:VNC_PASSWORD.Length -lt 8) {
+            throw 'Set repository secret VNC_PASSWORD (at least 8 characters).'
+          }
+          if ($env:VNC_PASSWORD -match '[\s"]') {
+            throw 'VNC_PASSWORD cannot contain spaces or double quotes.'
+          }
+          Write-Output "::add-mask::$($env:VNC_PASSWORD)"
+          $deadline = [DateTimeOffset]::UtcNow.AddMinutes(360).ToUnixTimeSeconds()
+          "DESKTOP_DEADLINE_UNIX=$deadline" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Desktop deadline: $([DateTimeOffset]::FromUnixTimeSeconds($deadline).ToString('u')) (UTC)"
+
+      - name: Connect Windows Server to private Tailscale network
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          # Fixed name keeps TERMSRV/win-runner stable, so RDP saves the password
+          # once. TAILSCALE_AUTHKEY must be an ephemeral key, otherwise an offline
+          # node keeps this name and the next runner becomes win-runner-1.
+          hostname: win-runner
+
+      - name: Preserve system DNS for GitHub and Tailscale reliability
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tailscale = Get-Command tailscale -ErrorAction Stop
+          & $tailscale.Source set --accept-dns=false
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not disable Tailscale DNS on this runner.'
+          }
+          Write-Host 'Tailscale DNS disabled on this runner; using the system resolver.'
+
+      - name: Enable Remote Desktop using the existing VNC password
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tailscale = Get-Command tailscale -ErrorAction Stop
+          $ip = (& $tailscale.Source ip -4 | Select-Object -First 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+            throw 'Tailscale did not return an IPv4 address.'
+          }
+          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # This runner is ephemeral. Relax only its local password-complexity
+          # requirement so the existing VNC_PASSWORD can also be the Windows
+          # login password. No new secret is introduced.
+          $securityTemplate = Join-Path $env:RUNNER_TEMP 'rdp-local-security.inf'
+          $securityDatabase = Join-Path $env:RUNNER_TEMP 'rdp-local-security.sdb'
+          & secedit.exe /export /cfg $securityTemplate /areas SECURITYPOLICY
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $securityTemplate)) {
+            throw 'Could not export the runner local security policy.'
+          }
+
+          $policyLines = @(Get-Content -LiteralPath $securityTemplate)
+          $systemAccessIndex = [Array]::IndexOf($policyLines, '[System Access]')
+          if ($systemAccessIndex -lt 0) {
+            throw 'The exported security template has no [System Access] section.'
+          }
+          $complexityIndex = -1
+          for ($i = $systemAccessIndex + 1; $i -lt $policyLines.Count; $i++) {
+            if ($policyLines[$i] -match '^\s*\[') { break }
+            if ($policyLines[$i] -match '^\s*PasswordComplexity\s*=') {
+              $complexityIndex = $i
+              break
+            }
+          }
+          if ($complexityIndex -ge 0) {
+            $policyLines[$complexityIndex] = 'PasswordComplexity = 0'
+          } else {
+            $policyLines = @($policyLines[0..$systemAccessIndex]) + 'PasswordComplexity = 0' + @($policyLines[($systemAccessIndex + 1)..($policyLines.Count - 1)])
+          }
+          Set-Content -LiteralPath $securityTemplate -Value $policyLines -Encoding Unicode
+          & secedit.exe /configure /db $securityDatabase /cfg $securityTemplate /overwrite /areas SECURITYPOLICY /quiet
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not relax local password complexity on this ephemeral runner.'
+          }
+
+          $securePassword = ConvertTo-SecureString $env:VNC_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $securePassword
+          Write-Host 'Set runneradmin password from the existing VNC_PASSWORD secret; no additional password secret is used.'
+
+          $user = Get-LocalUser -Name 'runneradmin' -ErrorAction Stop
+          $rdpUsers = Get-LocalGroup -SID 'S-1-5-32-555' -ErrorAction Stop
+          $membership = Get-LocalGroupMember -Group $rdpUsers -ErrorAction SilentlyContinue |
+            Where-Object { $_.SID -and $_.SID.Value -eq $user.SID.Value }
+          if (-not $membership) {
+            Add-LocalGroupMember -Group $rdpUsers -Member $user
+          }
+
+          $terminalServer = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          Set-ItemProperty -Path $terminalServer -Name fDenyTSConnections -Type DWord -Value 0
+          Set-ItemProperty -Path $rdpTcp -Name UserAuthentication -Type DWord -Value 1
+
+          $clipboardPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $clipboardPolicy -Force | Out-Null
+          Set-ItemProperty -Path $clipboardPolicy -Name fDisableClip -Type DWord -Value 0
+
+          Set-Service -Name 'TermService' -StartupType Automatic
+          Start-Service -Name 'TermService'
+          (Get-Service -Name 'TermService').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+          # Disable broad built-in rules; allow RDP only over the private tailnet.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $listener = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while (-not $listener -and [DateTime]::UtcNow -lt $deadline) {
+            $listener = Get-NetTCPConnection -State Listen -LocalPort 3389 -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $listener) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $listener) {
+            throw 'Remote Desktop did not start listening on TCP 3389.'
+          }
+
+          @(
+            '## Windows Remote Desktop is ready'
+            ''
+            "- Connect with mstsc.exe to: $ip"
+            '- Username: .\runneradmin'
+            '- Password: the same full VNC_PASSWORD repository secret.'
+            '- In Remote Desktop Connection: Local Resources > Clipboard must be checked.'
+            '- RDP firewall access is restricted to the private Tailscale IPv4 range.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
+
+      - name: Create desktop Shared folder and private SMB share
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sharePath = 'C:\Users\runneradmin\Desktop\Shared'
+          $shareName = 'Shared'
+          $ip = $env:TAILSCALE_IP
+          if ([string]::IsNullOrWhiteSpace($ip)) {
+            throw 'TAILSCALE_IP is missing; cannot bind the SMB firewall rule.'
+          }
+
+          New-Item -ItemType Directory -Path $sharePath -Force | Out-Null
+          $account = "$env:COMPUTERNAME\runneradmin"
+          $grant = "${account}:(OI)(CI)F"
+          & icacls.exe $sharePath /inheritance:e /grant:r $grant /T /C
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not grant runneradmin full access to the Shared folder.'
+          }
+
+          Set-Service -Name LanmanServer -StartupType Automatic
+          Start-Service -Name LanmanServer
+          (Get-Service -Name LanmanServer).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+
+          Get-SmbShare -Name $shareName -ErrorAction SilentlyContinue |
+            Remove-SmbShare -Force -Confirm:$false
+          New-SmbShare -Name $shareName -Path $sharePath -FullAccess $account -Description 'Temporary private Shared folder over Tailscale' | Out-Null
+
+          Get-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'File and Printer Sharing (SMB-In)' -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 445 -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          $listener = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while (-not $listener -and [DateTime]::UtcNow -lt $deadline) {
+            $listener = Get-NetTCPConnection -State Listen -LocalPort 445 -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $listener) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $listener) {
+            throw 'SMB did not start listening on TCP 445.'
+          }
+
+          @(
+            '## Shared folder is ready'
+            ''
+            "- Runner folder: $sharePath"
+            "- Network path: \\$ip\Shared"
+            '- Access is restricted by Windows Firewall to the Tailscale IPv4 range.'
+            '- SMB authentication uses runneradmin and the existing VNC_PASSWORD secret.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "Created $sharePath and shared it as \\$ip\Shared over Tailscale."
+
+      - name: Start OpenCode CLI install in the background
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+          if (-not $npmCommand) {
+            Write-Warning 'npm.cmd was not found on PATH; skipping the background OpenCode CLI install.'
+            return
+          }
+
+          # Invoke the Windows npm.cmd shim explicitly. Do not resolve "npm"
+          # because PowerShell may select npm.ps1, which cmd.exe can open via
+          # its file association instead of executing. Do not wait for install.
+          $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
+          $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
+          Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
+
+      - name: Check out repo assets
+        uses: actions/checkout@v4
+
+      - name: Start rclone X drive setup in the background
+        shell: powershell
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+          RCLONE_CONFIG_PASS: ${{ secrets.RCLONE_CONFIG_PASS }}
+          RCLONE_REMOTE: ${{ vars.RCLONE_REMOTE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG)) {
+            Write-Warning 'RCLONE_CONFIG is not set; skipping rclone X: setup.'
+            return
+          }
+
+          $bootstrap = Join-Path $env:GITHUB_WORKSPACE 'scripts\rclone-bootstrap.ps1'
+          if (-not (Test-Path -LiteralPath $bootstrap)) {
+            throw "rclone bootstrap script not found: $bootstrap"
+          }
+
+          # Download/install in a detached process; do not hold up the desktop.
+          $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $arguments = '-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $bootstrap + '"'
+          $process = Start-Process -FilePath $powerShellExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          Write-Host "Started rclone/WinFsp setup in the background (PID $($process.Id))."
+          Write-Host 'Progress log: C:\ProgramData\Rclone\rclone-bootstrap.log'
+          Write-Host 'X: will mount in runneradmin interactive sessions when setup completes.'
+
+      - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-TimeZone -Id 'FLE Standard Time'
+          Write-Host "Time zone: $((Get-TimeZone).Id)"
+
+          $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          New-Item -Path $personalize -Force | Out-Null
+          Set-ItemProperty -Path $personalize -Name EnableTransparency -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name AppsUseLightTheme -Type DWord -Value 0
+          Set-ItemProperty -Path $personalize -Name SystemUsesLightTheme -Type DWord -Value 0
+
+          $visualEffects = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $visualEffects -Force | Out-Null
+          Set-ItemProperty -Path $visualEffects -Name VisualFXSetting -Type DWord -Value 2
+
+          $desktop = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty -Path $desktop -Name UserPreferencesMask -Type Binary -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00))
+          Set-ItemProperty -Path $desktop -Name DragFullWindows -Value '0'
+          Set-ItemProperty -Path $desktop -Name MenuShowDelay -Value '0'
+          Set-ItemProperty -Path $desktop -Name MinAnimate -Value '0'
+
+          $languages = New-WinUserLanguageList -Language 'en-US'
+          $ukrainian = New-WinUserLanguageList -Language 'uk-UA'
+          $languages.Add($ukrainian[0])
+          $languages[0].InputMethodTips.Clear()
+          $languages[0].InputMethodTips.Add('0409:00000409')
+          $languages[1].InputMethodTips.Clear()
+          $languages[1].InputMethodTips.Add('0422:00020422')
+          Set-WinUserLanguageList -LanguageList $languages -Force
+          Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
+
+          Write-Host 'Configured input languages:'
+          Get-WinUserLanguageList | ForEach-Object {
+            Write-Host ("  " + $_.LanguageTag + " [" + ($_.InputMethodTips -join ', ') + "]")
+          }
+          Write-Host 'Dark theme enabled; transparency disabled; visual effects set for best performance.'
+          Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
+
+      - name: Apply hc1 theme to the desktop
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $theme = Join-Path $env:GITHUB_WORKSPACE '.github\runner\hc1.theme'
+          if (-not (Test-Path $theme)) {
+            throw "Theme file not found in checkout: $theme"
+          }
+
+          # Copying to the Desktop keeps a user-writable copy (the .theme handler
+          # stores its own copy under AppData when it is applied).
+          $desktopTheme = Join-Path ([Environment]::GetFolderPath('Desktop')) 'hc1.theme'
+          Copy-Item -Path $theme -Destination $desktopTheme -Force
+          Start-Process -FilePath $desktopTheme
+          Start-Sleep -Seconds 3
+          Write-Host "Applied theme: $desktopTheme"
+
+      - name: Configure taskbar (captured from the working desktop)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          New-Item -Path $advanced -Force | Out-Null
+          # Captured from the working runneradmin desktop session:
+          Set-ItemProperty -Path $advanced -Name TaskbarSmallIcons -Type DWord -Value 1
+          Set-ItemProperty -Path $advanced -Name TaskbarGlomLevel -Type DWord -Value 2   # never combine
+          Set-ItemProperty -Path $advanced -Name TaskbarAnimations -Type DWord -Value 0
+          Set-ItemProperty -Path $advanced -Name ShowCortanaButton -Type DWord -Value 1
+          Set-ItemProperty -Path $advanced -Name ShowSecondsInSystemClock -Type DWord -Value 0
+
+          # Position and auto-hide live in the StuckRects3 binary blob. Keep the
+          # existing geometry and only force: bottom edge, auto-hide off.
+          $stuck = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'
+          New-Item -Path $stuck -Force | Out-Null
+          $settings = (Get-ItemProperty -Path $stuck -Name Settings -ErrorAction SilentlyContinue).Settings
+          if ($null -eq $settings -or $settings.Length -lt 16) {
+            $settings = [byte[]]::new(48)
+            $settings[0] = 0x30
+            $settings[4] = 0xFE; $settings[5] = 0xFF; $settings[6] = 0xFF; $settings[7] = 0xFF
+          }
+          $settings[8]  = [byte]($settings[8] -band 0xFE)   # auto-hide OFF
+          $settings[12] = 3                                  # 3 = bottom edge
+          Set-ItemProperty -Path $stuck -Name Settings -Type Binary -Value $settings
+
+          # Explorer reads these at sign-in; restart it if a desktop is already up.
+          # Recreate the shortcut paths referenced by the captured Taskband binary data.
+          $pinFolder = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+          New-Item -ItemType Directory -Path $pinFolder -Force | Out-Null
+          $shell = New-Object -ComObject WScript.Shell
+          $explorerLink = $shell.CreateShortcut((Join-Path $pinFolder 'File Explorer.lnk'))
+          $explorerLink.TargetPath = Join-Path $env:WINDIR 'explorer.exe'
+          $explorerLink.IconLocation = (Join-Path $env:WINDIR 'explorer.exe') + ',0'
+          $explorerLink.Save()
+          $chromeCandidates = @(
+            (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
+          )
+          $chromeExe = $chromeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($chromeExe) {
+            $chromeLink = $shell.CreateShortcut((Join-Path $pinFolder 'Google Chrome.lnk'))
+            $chromeLink.TargetPath = $chromeExe
+            $chromeLink.IconLocation = $chromeExe + ',0'
+            $chromeLink.Save()
+          } else {
+            Write-Warning 'Chrome was not found; its captured taskbar pin may not resolve.'
+          }
+          $taskbandArchive = Join-Path $env:GITHUB_WORKSPACE '.github\runner\Taskband.reg.gz'
+          $taskbandReg = Join-Path $env:TEMP 'Taskband.reg'
+          $inputStream = [System.IO.File]::OpenRead($taskbandArchive)
+          try {
+            $gzip = New-Object System.IO.Compression.GZipStream($inputStream, [System.IO.Compression.CompressionMode]::Decompress)
+            try {
+              $outputStream = [System.IO.File]::Create($taskbandReg)
+              try { $gzip.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+            } finally { $gzip.Dispose() }
+          } finally { $inputStream.Dispose() }
+          & reg.exe import $taskbandReg
+          if ($LASTEXITCODE -ne 0) { throw "Taskband registry import failed: exit code $LASTEXITCODE" }
+          Write-Host 'Imported captured Taskband pin layout.'
+
+          Get-Process -Name explorer -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
+          Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
+
+      - name: Set cmd and console fonts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fontName = 'Cascadia Mono'
+          Add-Type -AssemblyName System.Drawing
+          $installedFonts = (New-Object System.Drawing.Text.InstalledFontCollection).Families |
+            ForEach-Object { $_.Name }
+          if ($installedFonts -notcontains $fontName) {
+            Write-Warning "'$fontName' is not installed; using Consolas for classic cmd.exe consoles."
+            $fontName = 'Consolas'
+          }
+
+          # TrueType fixed-pitch console font: FF_MODERN (0x30) + TMPF_TRUETYPE
+          # and the console's fixed-pitch flag (0x06) = 0x36.
+          $fontFamily = 0x36
+          $fontWeight = 400
+          $fontSize = 18 -shl 16
+
+          # cmd.exe has its own application-specific settings key. Create it
+          # explicitly so an old per-app setting cannot override the defaults.
+          $cmdKey = 'HKCU:\Console\%SystemRoot%_system32_cmd.exe'
+          $consoleKeys = @('HKCU:\Console', $cmdKey)
+          $consoleKeys += Get-ChildItem 'HKCU:\Console' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path 'HKCU:\Console' $_.PSChildName } |
+            Where-Object { $_ -notin $consoleKeys }
+
+          foreach ($key in $consoleKeys) {
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name FaceName -Type String -Value $fontName
+            Set-ItemProperty -Path $key -Name FontSize -Type DWord -Value $fontSize
+            Set-ItemProperty -Path $key -Name FontFamily -Type DWord -Value $fontFamily
+            Set-ItemProperty -Path $key -Name FontWeight -Type DWord -Value $fontWeight
+          }
+          Write-Host "Classic console font configured: $fontName, size 18, including the cmd.exe profile."
+
+          # Windows Terminal: merge into existing settings when present; create
+          # defaults otherwise. This is harmless on images without Terminal.
+          foreach ($family in @('Microsoft.WindowsTerminal_8wekyb3d8bbwe', 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe')) {
+            $stateDir = Join-Path $env:LOCALAPPDATA "Packages\$family\LocalState"
+            New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+            $settingsPath = Join-Path $stateDir 'settings.json'
+
+            $settings = $null
+            if (Test-Path $settingsPath) {
+              try {
+                $settings = Get-Content -Path $settingsPath -Raw | ConvertFrom-Json
+              } catch {
+                Write-Warning "Could not parse $settingsPath; leaving it unchanged. $($_.Exception.Message)"
+                continue
+              }
+            }
+            if (-not $settings) { $settings = [pscustomobject]@{} }
+            if (-not $settings.profiles) {
+              $settings | Add-Member -NotePropertyName profiles -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults) {
+              $settings.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([pscustomobject]@{})
+            }
+            if (-not $settings.profiles.defaults.font) {
+              $settings.profiles.defaults | Add-Member -NotePropertyName font -NotePropertyValue ([pscustomobject]@{})
+            }
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name face -Value $fontName -Force
+            $settings.profiles.defaults.font | Add-Member -MemberType NoteProperty -Name size -Value 18 -Force
+
+            $json = $settings | ConvertTo-Json -Depth 32
+            [System.IO.File]::WriteAllText($settingsPath, $json, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Windows Terminal font configured: $settingsPath"
+          }
+
+      - name: Keep Windows Server desktop available until the deadline
+        shell: powershell
+        run: |
+          $deadline = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:DESKTOP_DEADLINE_UNIX)
+          Write-Host "Desktop stays available until $($deadline.ToString('u')) (UTC)."
+          @(
+            '## Desktop session window'
+            ''
+            "- Available until: $($deadline.ToString('u')) (UTC)"
+            '- The workflow cleans up the temporary SMB share and firewall rules automatically after this window.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          while ([DateTimeOffset]::UtcNow -lt $deadline) {
+            $remaining = ($deadline - [DateTimeOffset]::UtcNow).TotalSeconds
+            Start-Sleep -Seconds ([int][Math]::Max(1, [Math]::Min(60, $remaining)))
+          }
+
+      - name: Remove temporary SMB and RDP firewall rules
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-SmbShare -Name 'Shared' -ErrorAction SilentlyContinue |
+            Remove-SmbShare -Force -Confirm:$false
+          Get-NetFirewallRule -DisplayName 'GitHub runner SMB over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'GitHub runner RDP over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
