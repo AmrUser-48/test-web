@@ -249,18 +249,18 @@ jobs:
           Set-WinDefaultInputMethodOverride -InputTip '0409:00000409'
 
           # Install and apply the supplied dark.theme for runneradmin.
-          $themeSource = Join-Path $env:GITHUB_WORKSPACE '.github\\runner\\dark.theme'
+          $themeSource = Join-Path $env:GITHUB_WORKSPACE '.github\runner\dark.theme'
           if (-not (Test-Path -LiteralPath $themeSource)) {
             throw "Desktop theme file not found: $themeSource"
           }
-          $themeDirectory = Join-Path $env:LOCALAPPDATA 'Microsoft\\Windows\\Themes'
+          $themeDirectory = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Themes'
           New-Item -ItemType Directory -Path $themeDirectory -Force | Out-Null
           $themePath = Join-Path $themeDirectory 'dark.theme'
           Copy-Item -LiteralPath $themeSource -Destination $themePath -Force
 
           # Opening a .theme applies its settings to the current user's profile.
           $themeProcess = Start-Process -FilePath $themePath -WindowStyle Hidden -PassThru
-          $themeKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes'
+          $themeKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes'
           $themeApplied = $false
           $themeDeadline = [DateTime]::UtcNow.AddSeconds(30)
           while ([DateTime]::UtcNow -lt $themeDeadline) {
