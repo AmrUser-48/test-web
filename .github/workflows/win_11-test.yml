@@ -52,6 +52,47 @@ jobs:
           Write-Host "Desktop deadline: $([DateTimeOffset]::FromUnixTimeSeconds($deadline).ToString('u')) (UTC)"
 
 
+      - name: Hide Hosted Compute Agent window
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace RunnerWindow -Name NativeMethods -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern bool IsWindowVisible(System.IntPtr hWnd);
+          '@
+
+          $pattern = '(?i)hosted[-_ ]?compute[-_ ]?agent'
+          $targets = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            try {
+              $_.Refresh()
+              ($_.ProcessName -match $pattern) -or ($_.MainWindowTitle -match $pattern)
+            } catch {
+              $false
+            }
+          })
+
+          $hidden = 0
+          foreach ($target in $targets) {
+            try {
+              $target.Refresh()
+              $window = $target.MainWindowHandle
+              if ($window -ne [IntPtr]::Zero -and [RunnerWindow.NativeMethods]::IsWindowVisible($window)) {
+                [void][RunnerWindow.NativeMethods]::ShowWindow($window, 0)
+                if (-not [RunnerWindow.NativeMethods]::IsWindowVisible($window)) {
+                  $hidden++
+                  Write-Host "Hid Hosted Compute Agent window (PID $($target.Id)). Process remains running."
+                }
+              }
+            } catch {
+              Write-Warning "Could not hide the Hosted Compute Agent window for PID $($target.Id): $($_.Exception.Message)"
+            }
+          }
+          if ($hidden -eq 0) {
+            Write-Warning 'No visible Hosted Compute Agent main window was found; no process was terminated.'
+          }
       - name: Connect Windows Server to private Tailscale network
         uses: tailscale/github-action@v4
         with:
