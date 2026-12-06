@@ -33,8 +33,7 @@ $RdpTimeoutMinutes          = 5
 # forever. (Invoke-RestMethod has no default timeout.)
 $GitHubTimeoutSec = 30
 
-# Tailscale hostname configured by .github/workflows/win_11.yml.
-# If an old
+# Tailscale hostname configured by .github/workflows/win_11.yml. If an old
 # offline node still holds the name, Tailscale renames this runner to
 # win-runner-1, win-runner-2, ... which is matched too.
 $RunnerHostName = 'win-runner'
@@ -215,7 +214,11 @@ function ConvertTo-DateTimeOffset {
 # ============================================================
 
 Write-Host 'Checking GitHub access...'
-Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers $Headers -Method Get -TimeoutSec $GitHubTimeoutSec | Out-Null
+try {
+    Invoke-RestMethod -Uri 'https://api.github.com/user' -Headers $Headers -Method Get -TimeoutSec $GitHubTimeoutSec | Out-Null
+} catch {
+    throw "GitHub authentication failed. Verify the PAT is valid and has Actions read/write access to $Repository. $($_.Exception.Message)"
+}
 
 # workflow_dispatch can only target a ref that exists on GitHub.
 $BranchRef = [uri]::EscapeDataString($Branch)
