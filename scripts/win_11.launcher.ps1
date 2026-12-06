@@ -282,7 +282,7 @@ try {
     Write-Host "Windows now allows saved RDP credentials for TERMSRV/$Target."
 }
 
-# Configure the stable target before dispatching a workflow, so a missing local
+# Configure the RDP credential delegation target before dispatching, so a missing local
 # Windows policy never starts a runner that cannot be connected to without a prompt.
 $CredentialPolicyTarget = if ($Workflow -eq 'win_11-test.yml') { "$RunnerHostName-*" } else { $RunnerHostName }
 Ensure-NtlmOnlySavedCredentialPolicy -Target $CredentialPolicyTarget
@@ -344,8 +344,8 @@ while ((Get-Date) -lt $Deadline -and -not $Run) {
 if (-not $Run) { throw 'Could not identify the newly started workflow run.' }
 
 $RunId = [string]$Run.id
-# The selected workflow uses its configured fixed Tailscale hostname.
-# It is NOT derived from $RunId. A stale offline node may receive a numeric suffix.
+# The production workflow uses its fixed hostname. The test workflow gets a unique
+# hostname per run and attempt, avoiding stale MagicDNS records from earlier runners.
 $HostName = $RunnerHostName
 if ($Workflow -eq 'win_11-test.yml') {
     $RunAttempt = 1
@@ -374,8 +374,8 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
         foreach ($Peer in $Status.Peer.PSObject.Properties) {
             $Device = $Peer.Value
 
-            # Match the selected workflow hostname and any numeric suffix
-            # Tailscale adds if a stale offline node already owns that name.
+            # Match the exact run-specific test hostname, or the configured
+            # production hostname (including Tailscale's suffix if one is needed).
             # Check both HostName and the MagicDNS label.
             $ShortNames = @($Device.HostName, (([string]$Device.DNSName -split '\.')[0])) |
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
@@ -407,23 +407,20 @@ Assert-WorkflowActive
 if (-not $RemoteIp) { throw 'Timed out waiting for the Windows runner in Tailscale.' }
 Write-Host "Runner found at $RemoteIp."
 
-# Use the fixed Tailscale name for every run so Windows always looks up the
-# same TERMSRV credential. If the name is stale or DNS is unavailable, stop
-# rather than silently switching to a new IP credential target.
-# Always use the stable Tailscale name. The runner receives a new tailnet IP
-# on later workflow runs, so connecting by IP creates a new TERMSRV credential
-# target and causes mstsc to ask for the password again.
+# Use the exact Tailscale hostname discovered for this run as the RDP address
+# and credential target. If its DNS does not point to this runner, stop rather
+# than silently switching to an IP and bypassing the saved-credential target.
 $RdpAddress = $HostName
 try {
     $Resolved = @([System.Net.Dns]::GetHostAddresses($RdpAddress) | ForEach-Object { $_.IPAddressToString })
 } catch {
-    throw "The stable Tailscale name '$RdpAddress' does not resolve on this PC. Enable Tailscale MagicDNS; refusing to fall back to a changing IP and trigger an RDP password prompt."
+    throw "The Tailscale name '$RdpAddress' does not resolve on this PC. Enable Tailscale MagicDNS; refusing to fall back to an IP and bypass the saved-credential target."
 }
 if ($Resolved -notcontains $RemoteIp) {
-    throw "The stable Tailscale name '$RdpAddress' resolves to '$($Resolved -join ', ')', not this runner ($RemoteIp). Refusing an IP fallback that would bypass the saved RDP credential target."
+    throw "The Tailscale name '$RdpAddress' resolves to '$($Resolved -join ', ')', not this runner ($RemoteIp). Refusing an IP fallback that would bypass the saved RDP credential target."
 }
 $RdpNames = @($RdpAddress)
-Write-Host "Connecting as '$RdpAddress' (resolves to $RemoteIp); this matches the persistent TERMSRV credential target."
+Write-Host "Connecting as '$RdpAddress' (resolves to $RemoteIp); this matches the TERMSRV credential target."
 
 # ============================================================
 # TCP READINESS
