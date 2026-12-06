@@ -50,6 +50,97 @@ jobs:
           $deadline = [DateTimeOffset]::UtcNow.AddMinutes(360).ToUnixTimeSeconds()
           "DESKTOP_DEADLINE_UNIX=$deadline" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Desktop deadline: $([DateTimeOffset]::FromUnixTimeSeconds($deadline).ToString('u')) (UTC)"
+ 
+          # Hide only the Hosted Compute Agent window in runneradmin's RDP session.
+          # The agent itself remains running. This is a one-shot logon action:
+          # no polling, sleep, download, or wait is added to runner startup.
+          $hideScriptPath = Join-Path $env:ProgramData 'hide-hosted-compute-agent-window.ps1'
+          $hideScript = @'
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Diagnostics;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class HcaWindowHider
+{
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+
+    public static int Hide()
+    {
+        var agentProcessIds = new HashSet<uint>();
+        foreach (Process process in Process.GetProcesses())
+        {
+            try
+            {
+                if (process.ProcessName.IndexOf("hosted-compute-agent", StringComparison.OrdinalIgnoreCase) >= 0)
+                    agentProcessIds.Add((uint)process.Id);
+            }
+            catch { }
+            finally { process.Dispose(); }
+        }
+
+        int hidden = 0;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+        {
+            if (!IsWindowVisible(hWnd))
+                return true;
+
+            var title = new StringBuilder(512);
+            GetWindowText(hWnd, title, title.Capacity);
+
+            uint processId;
+            GetWindowThreadProcessId(hWnd, out processId);
+
+            string caption = title.ToString();
+            bool isAgentWindow =
+                agentProcessIds.Contains(processId) ||
+                caption.IndexOf("hosted-compute-agent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                caption.IndexOf("hosted compute agent", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (isAgentWindow && ShowWindowAsync(hWnd, 0))
+                hidden++;
+
+            return true;
+        }, IntPtr.Zero);
+
+        return hidden;
+    }
+}
+"@
+
+$hiddenCount = [HcaWindowHider]::Hide()
+$logPath = Join-Path $env:ProgramData 'hosted-compute-agent-window.log'
+$logLine = '[{0}] Hidden matching windows: {1}{2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $hiddenCount, [Environment]::NewLine
+[System.IO.File]::AppendAllText($logPath, $logLine, (New-Object System.Text.UTF8Encoding($false)))
+'@
+          Set-Content -LiteralPath $hideScriptPath -Value $hideScript -Encoding UTF8
+
+          $hidePowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $hideArguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $hideScriptPath + '"'
+          $hideAction = New-ScheduledTaskAction -Execute $hidePowerShell -Argument $hideArguments
+          $hideTrigger = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+          $hidePrincipal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+          $hideSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 15)
+          Register-ScheduledTask -TaskName 'Hide Hosted Compute Agent Window' -Action $hideAction -Trigger $hideTrigger -Principal $hidePrincipal -Settings $hideSettings -Force | Out-Null
+          Write-Host 'Registered one-shot hidden-window cleanup for runneradmin logon; the Hosted Compute Agent process is not stopped.'
 
       - name: Connect Windows Server to private Tailscale network
         uses: tailscale/github-action@v4
