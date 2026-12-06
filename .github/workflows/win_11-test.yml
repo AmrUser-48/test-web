@@ -97,8 +97,8 @@ jobs:
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          # Separate test hostname prevents collision with the regular win_11 runner.
-          hostname: win-runner-test
+          # Unique per-run/attempt hostname prevents stale MagicDNS names from earlier runners.
+          hostname: win-runner-test-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Preserve system DNS for GitHub and Tailscale reliability
         shell: powershell
