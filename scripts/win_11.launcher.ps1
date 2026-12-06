@@ -402,20 +402,18 @@ if (Test-Path -LiteralPath $NtlmOnlyKey) {
 if (-not $NtlmOnlyAllowed) {
     throw "Windows is not allowed to send saved credentials to TERMSRV/$RdpAddress (NTLM-only server). Run .\scripts\enable-rdp-saved-credentials.ps1 once from an elevated PowerShell, then rerun this launcher."
 }
+$DeviceGuard = $null
 try {
     $DeviceGuard = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
-    if (@($DeviceGuard.SecurityServicesRunning) -contains 1) {
-        throw 'Windows Credential Guard is running and this launcher cannot verify that it will permit the saved NTLM RDP credential. Refusing to launch mstsc and cause a password prompt.'
-    }
 } catch {
-    # Device Guard info not available on this edition; nothing to report.
+    # Device Guard information is unavailable on this Windows edition.
+}
+if ($DeviceGuard -and @($DeviceGuard.SecurityServicesRunning) -contains 1) {
+    throw 'Windows Credential Guard is running and this launcher cannot verify that it will permit the saved NTLM RDP credential. Refusing to launch mstsc and cause a password prompt.'
 }
 
-# mstsc looks up a Domain credential (cmdkey /add). A Generic credential is not
-# always used, which is why the password prompt kept appearing. Store Domain first.
-# mstsc may look the password up under the name in the .rdp file, under the
-# IP, or under the name the IP reverse-resolves to. Save every variant so the
-# lookup always hits an entry.
+# RDP uses a TERMSRV generic credential. Keep one stable target matching the
+# fixed Tailscale name used in the .rdp file.
 foreach ($CredTarget in $CredTargets) {
     # Do not delete the existing credential first. If a write fails, preserve
     # the last working password instead of guaranteeing an RDP prompt.
