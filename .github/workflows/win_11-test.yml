@@ -430,6 +430,7 @@ jobs:
           Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
 
       - name: Report rclone X drive setup status
+        if: always()
         shell: powershell
         env:
           RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
@@ -440,18 +441,10 @@ jobs:
             return
           }
 
-          # Never fails the job; it only makes a broken rclone setup visible.
+          # Report the current state once; never wait for the detached bootstrap.
           $log = Join-Path $env:ProgramData 'Rclone\rclone-bootstrap.log'
-          $state = 'pending'
-          $deadline = [DateTime]::UtcNow.AddSeconds(180)
-          while ([DateTime]::UtcNow -lt $deadline) {
-            $text = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
-            if ($text -match 'Rclone background setup completed\.') { $state = 'ok'; break }
-            if ($text -match 'ERROR:') { $state = 'error'; break }
-            Start-Sleep -Seconds 3
-          }
-
-          if ($state -eq 'ok') {
+          $text = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
+          if ($text -match 'Rclone background setup completed\.') {
             Write-Host 'rclone/WinFsp setup finished; the Rclone X Drive task is registered.'
             @(
               '## Rclone X: drive'
@@ -459,8 +452,8 @@ jobs:
               '- Setup finished. X: mounts automatically when you connect over RDP (and on RDP reconnect).'
               '- Runner logs: C:\ProgramData\Rclone\rclone-bootstrap.log and rclone-mount.log'
             ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          } elseif ($state -eq 'error') {
-            $errorLine = (Get-Content -LiteralPath $log | Where-Object { $_ -match 'ERROR:' } | Select-Object -Last 1)
+          } elseif ($text -match 'ERROR:') {
+            $errorLine = ($text -split '\r?\n' | Where-Object { $_ -match 'ERROR:' } | Select-Object -Last 1)
             Write-Host "::warning title=rclone X: setup failed::$errorLine"
             @(
               '## Rclone X: drive - SETUP FAILED'
@@ -469,9 +462,8 @@ jobs:
               '- Full log on the runner: C:\ProgramData\Rclone\rclone-bootstrap.log'
             ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           } else {
-            Write-Host '::warning title=rclone X: setup still running::Bootstrap had not finished after 180s; check rclone-bootstrap.log on the runner.'
+            Write-Warning 'rclone bootstrap has not written a completion or error marker yet; it continues in the background. Check rclone-bootstrap.log on the runner.'
           }
-
       - name: Keep Windows Server desktop available until the deadline
         shell: powershell
         run: |
