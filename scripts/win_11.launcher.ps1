@@ -26,10 +26,11 @@ $RdpTimeoutMinutes          = 5
 # forever. (Invoke-RestMethod has no default timeout.)
 $GitHubTimeoutSec = 30
 
-# Tailscale hostname configured by .github/workflows/win_11.yml. If an old
-# offline node still holds the name, Tailscale renames this runner to
-# win-runner-1, win-runner-2, ... which is matched too.
-$RunnerHostName = 'win-runner'
+# Match each workflow to the separate Tailscale hostname configured in its YAML.
+$WorkflowHostNames = @{
+    'win_11.yml'      = 'win-runner'
+    'win_11-test.yml' = 'win-runner-test'
+}
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -41,7 +42,7 @@ if ([string]::IsNullOrWhiteSpace($RdpPassword) -or $RdpPassword.Length -lt 8) {
     throw 'RDP password must be at least 8 characters and must match VNC_PASSWORD.'
 }
 if ($RdpPassword -match '[\s"]') {
-    throw 'RDP password cannot contain spaces or double quotes; win_11.yml rejects them.'
+    throw 'RDP password cannot contain spaces or double quotes; the selected workflow rejects them.'
 }
 
 $Headers = @{
@@ -52,9 +53,10 @@ $Headers = @{
 }
 $Api = "https://api.github.com/repos/$Repository"
 $WorkflowUrl = "$Api/actions/workflows/$Workflow"
-if ($Workflow -ne 'win_11.yml' -or $Branch -ne 'main') {
-    throw 'This launcher is pinned to win_11.yml on main.'
+if ($Branch -ne 'main' -or -not $WorkflowHostNames.ContainsKey($Workflow)) {
+    throw "This launcher supports win_11.yml or win_11-test.yml on main; unsupported workflow: $Workflow"
 }
+$RunnerHostName = [string]$WorkflowHostNames[$Workflow]
 $Mstsc = "$env:WINDIR\System32\mstsc.exe"
 if (-not (Test-Path -LiteralPath $Mstsc)) { throw 'mstsc.exe was not found.' }
 
@@ -341,9 +343,8 @@ while ((Get-Date) -lt $Deadline -and -not $Run) {
 if (-not $Run) { throw 'Could not identify the newly started workflow run.' }
 
 $RunId = [string]$Run.id
-# The workflow joins Tailscale as a FIXED hostname (win_11.yml:
-# tailscale/github-action@v4, hostname: win-runner). It is NOT derived from
-# $RunId. A stale offline node can make this runner become win-runner-1, etc.
+# The selected workflow uses its configured fixed Tailscale hostname.
+# It is NOT derived from $RunId. A stale offline node may receive a numeric suffix.
 $HostName = $RunnerHostName
 Write-Host "Workflow run: $RunId"
 Write-Host "Waiting for Tailscale device: $HostName"
@@ -365,9 +366,9 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
         foreach ($Peer in $Status.Peer.PSObject.Properties) {
             $Device = $Peer.Value
 
-            # Match the fixed workflow hostname 'win-runner' and, if a stale
-            # offline node holds the name, Tailscale's renamed 'win-runner-1',
-            # 'win-runner-2', ... Check both HostName and the MagicDNS label.
+            # Match the selected workflow hostname and any numeric suffix
+            # Tailscale adds if a stale offline node already owns that name.
+            # Check both HostName and the MagicDNS label.
             $ShortNames = @($Device.HostName, (([string]$Device.DNSName -split '\.')[0])) |
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
             $NameMatches = @($ShortNames | Where-Object { $_ -eq $HostName -or $_ -like "$HostName-*" }).Count -gt 0
