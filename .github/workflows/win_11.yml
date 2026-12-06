@@ -87,8 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
             Write-Warning 'GH_PAT is not configured; skipping optional gh/git authentication. The runner will continue without GitHub credentials.'
-          }
-          else {
+          } else {
             $gh = Get-Command gh -ErrorAction Stop
             $git = Get-Command git -ErrorAction Stop
 
@@ -117,7 +116,37 @@ jobs:
             # Verify Git receives a credential without printing the credential itself.
             $credentialInput = [string]::Join([Environment]::NewLine, @('protocol=https', 'host=github.com', '')) + [Environment]::NewLine
             $credentialProbe = $credentialInput | & $git.Source credential fill 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not (@($credentialProbe) -match '^password=.+      # Started early (right after networking is up) so the WinFsp/rclone download,
+            if ($LASTEXITCODE -ne 0 -or -not (@($credentialProbe) -match '^password=.+$')) {
+              throw 'Git credential verification failed: Git did not receive a GitHub HTTPS token from its configured helper.'
+            }
+            $credentialProbe = $null
+            $credentialInput = $null
+
+            $id = (& $gh.Source api user --jq .id 2>$null | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($id)) {
+              & $git.Source config --global user.name "$login"
+              if ($LASTEXITCODE -ne 0) { throw 'Could not set Git user.name.' }
+              & $git.Source config --global user.email "$id+$login@users.noreply.github.com"
+              if ($LASTEXITCODE -ne 0) { throw 'Could not set Git user.email.' }
+            }
+
+            # Persist both names in runneradmin's user environment for interactive sessions.
+            # In PowerShell, read them with $env:GH_PAT and $env:GH_TOKEN.
+            $env:GH_TOKEN = $env:GH_PAT
+            [Environment]::SetEnvironmentVariable('GH_PAT', $env:GH_PAT, [EnvironmentVariableTarget]::User)
+            [Environment]::SetEnvironmentVariable('GH_TOKEN', $env:GH_PAT, [EnvironmentVariableTarget]::User)
+
+            $savedPat = [Environment]::GetEnvironmentVariable('GH_PAT', [EnvironmentVariableTarget]::User)
+            $savedToken = [Environment]::GetEnvironmentVariable('GH_TOKEN', [EnvironmentVariableTarget]::User)
+            if ($savedPat -cne $env:GH_PAT -or $savedToken -cne $env:GH_PAT) {
+              throw 'Could not persist GH_PAT and GH_TOKEN in runneradmin user environment.'
+            }
+
+            Write-Host "gh and git HTTPS credentials are verified for runneradmin ($login)."
+            Write-Host 'GH_PAT and GH_TOKEN are set for future runneradmin interactive sessions.'
+          }
+
+      # Started early (right after networking is up) so the WinFsp/rclone download,
       # install and 'Rclone X Drive' logon task registration run in parallel with
       # the RDP, theme and taskbar steps below. The task mounts X: in runneradmin's
       # interactive session at RDP logon and again on RDP reconnect.
