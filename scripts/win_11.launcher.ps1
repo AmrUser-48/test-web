@@ -284,7 +284,8 @@ try {
 
 # Configure the stable target before dispatching a workflow, so a missing local
 # Windows policy never starts a runner that cannot be connected to without a prompt.
-Ensure-NtlmOnlySavedCredentialPolicy -Target $RunnerHostName
+$CredentialPolicyTarget = if ($Workflow -eq 'win_11-test.yml') { "$RunnerHostName-*" } else { $RunnerHostName }
+Ensure-NtlmOnlySavedCredentialPolicy -Target $CredentialPolicyTarget
 
 # ============================================================
 # CHECK LOCAL TOOLS AND GITHUB
@@ -346,6 +347,13 @@ $RunId = [string]$Run.id
 # The selected workflow uses its configured fixed Tailscale hostname.
 # It is NOT derived from $RunId. A stale offline node may receive a numeric suffix.
 $HostName = $RunnerHostName
+if ($Workflow -eq 'win_11-test.yml') {
+    $RunAttempt = 1
+    if ($Run.PSObject.Properties.Name -contains 'run_attempt' -and [int]$Run.run_attempt -gt 0) {
+        $RunAttempt = [int]$Run.run_attempt
+    }
+    $HostName = "$RunnerHostName-$RunId-$RunAttempt"
+}
 Write-Host "Workflow run: $RunId"
 Write-Host "Waiting for Tailscale device: $HostName"
 Assert-WorkflowActive
@@ -371,7 +379,11 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
             # Check both HostName and the MagicDNS label.
             $ShortNames = @($Device.HostName, (([string]$Device.DNSName -split '\.')[0])) |
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-            $NameMatches = @($ShortNames | Where-Object { $_ -eq $HostName -or $_ -like "$HostName-*" }).Count -gt 0
+            $NameMatches = if ($Workflow -eq 'win_11-test.yml') {
+                @($ShortNames | Where-Object { $_ -eq $HostName }).Count -gt 0
+            } else {
+                @($ShortNames | Where-Object { $_ -eq $HostName -or $_ -like "$HostName-*" }).Count -gt 0
+            }
 
             if ($NameMatches -and $Device.Online) {
                 $Ips = @($Device.TailscaleIPs) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
@@ -479,7 +491,8 @@ if (Test-Path -LiteralPath $NtlmOnlyKey) {
     $NtlmOnlyItem = Get-Item -LiteralPath $NtlmOnlyKey
     foreach ($ValueName in $NtlmOnlyItem.GetValueNames()) {
         $Entry = [string]$NtlmOnlyItem.GetValue($ValueName)
-        if ($Entry -eq 'TERMSRV/*' -or $Entry -eq "TERMSRV/$RdpAddress") { $NtlmOnlyAllowed = $true }
+        $CredentialTarget = "TERMSRV/$RdpAddress"
+        if ($Entry -eq 'TERMSRV/*' -or $Entry -eq $CredentialTarget -or $CredentialTarget -like $Entry) { $NtlmOnlyAllowed = $true }
     }
 }
 if (-not $NtlmOnlyAllowed) {
@@ -495,8 +508,8 @@ if ($DeviceGuard -and @($DeviceGuard.SecurityServicesRunning) -contains 1) {
     throw 'Windows Credential Guard is running and this launcher cannot verify that it will permit the saved NTLM RDP credential. Refusing to launch mstsc and cause a password prompt.'
 }
 
-# RDP uses a TERMSRV generic credential. Keep one stable target matching the
-# fixed Tailscale name used in the .rdp file.
+# RDP uses a TERMSRV generic credential for the exact Tailscale name used in the .rdp file.
+# The test launcher uses a run-specific hostname covered by its scoped wildcard policy.
 foreach ($CredTarget in $CredTargets) {
     # Do not delete the existing credential first. If a write fails, preserve
     # the last working password instead of guaranteeing an RDP prompt.
