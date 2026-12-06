@@ -50,9 +50,7 @@ jobs:
           $deadline = [DateTimeOffset]::UtcNow.AddMinutes(360).ToUnixTimeSeconds()
           "DESKTOP_DEADLINE_UNIX=$deadline" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Desktop deadline: $([DateTimeOffset]::FromUnixTimeSeconds($deadline).ToString('u')) (UTC)"
- 
-          # The Hosted Compute Agent window hider is registered by the
-          # 'Register Hosted Compute Agent window hider' step below.
+
 
       - name: Connect Windows Server to private Tailscale network
         uses: tailscale/github-action@v4
@@ -80,31 +78,6 @@ jobs:
           # Don't leave the read-only GITHUB_TOKEN in the workspace's git config;
           # it would override the GH_PAT credentials below and make git push fail.
           persist-credentials: false
-
-      # Registered before RDP is enabled, so the task exists before the first logon.
-      # The Hosted Compute Agent window only appears in the RDP session, so a logon
-      # trigger is the right moment; the script itself waits for the window.
-      - name: Register Hosted Compute Agent window hider
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $source = Join-Path $env:GITHUB_WORKSPACE 'scripts\hide-hosted-compute-agent-window.ps1'
-          if (-not (Test-Path -LiteralPath $source)) {
-            throw "Hide script not found: $source"
-          }
-          $target = Join-Path $env:ProgramData 'hide-hosted-compute-agent-window.ps1'
-          Copy-Item -LiteralPath $source -Destination $target -Force
-
-          $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-          $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $target + '"'
-          $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $arguments
-          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
-          $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest
-          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-          Register-ScheduledTask -TaskName 'Hide Hosted Compute Agent Window' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-          Write-Host 'Registered logon task: hides the Hosted Compute Agent window (the agent process is not stopped).'
-          Write-Host 'Log on the runner: C:\ProgramData\hosted-compute-agent-window.log'
 
       - name: Authenticate gh and git with GH_PAT
         shell: powershell
