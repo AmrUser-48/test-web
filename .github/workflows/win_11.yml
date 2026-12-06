@@ -130,7 +130,7 @@ jobs:
           $logPath = Join-Path $env:ProgramData 'hosted-compute-agent-window.log'
           $logLine = '[{0}] Hidden matching windows: {1}{2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $hiddenCount, [Environment]::NewLine
           [System.IO.File]::AppendAllText($logPath, $logLine, (New-Object System.Text.UTF8Encoding($false)))
-'@
+          '@
           Set-Content -LiteralPath $hideScriptPath -Value $hideScript -Encoding UTF8
 
           $hidePowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
