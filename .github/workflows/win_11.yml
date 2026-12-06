@@ -134,14 +134,36 @@ jobs:
               $gh = Get-Command gh -ErrorAction Stop
               $git = Get-Command git -ErrorAction Stop
 
-              # gh uses GH_TOKEN directly for non-interactive automation.
-              # This avoids the interactive gh auth login --with-token flow.
+              # Validate the supplied PAT, then store it as a normal gh login.
+              # GH_TOKEN alone is process-scoped and is not written to gh's credential store.
               $env:GH_TOKEN = $env:GH_PAT
-
               $login = (& $gh.Source api user --jq .login 2>$null | Out-String).Trim()
               $ghExitCode = $LASTEXITCODE
               if ($ghExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($login)) {
                 throw "GitHub rejected GH_PAT (gh api user exit code $ghExitCode)."
+              }
+
+              # Remove environment-token overrides before logging in, so the saved
+              # credential is what later runneradmin sessions will actually use.
+              Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+              Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
+              $env:GH_PAT | & $gh.Source auth login --hostname github.com --git-protocol https --with-token
+              if ($LASTEXITCODE -ne 0) {
+                throw "gh auth login --with-token failed (exit code $LASTEXITCODE)."
+              }
+
+              # Verify the persisted login with both environment-token variables absent.
+              $storedLogin = (& $gh.Source api user --jq .login 2>$null | Out-String).Trim()
+              $storedExitCode = $LASTEXITCODE
+              if ($storedExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($storedLogin)) {
+                throw 'GitHub CLI did not retain the login after GH_TOKEN was removed.'
+              }
+              if ($storedLogin -cne $login) {
+                throw "Stored GitHub account '$storedLogin' does not match the validated account '$login'."
+              }
+              & $gh.Source auth status --hostname github.com
+              if ($LASTEXITCODE -ne 0) {
+                throw 'gh auth status failed for the persisted login.'
               }
 
               & $gh.Source auth setup-git --hostname github.com
@@ -149,42 +171,41 @@ jobs:
                 throw "gh auth setup-git failed (exit code $LASTEXITCODE)."
               }
 
-              & $gh.Source auth status --hostname github.com
-              if ($LASTEXITCODE -ne 0) {
-                throw 'gh auth status failed after GH_TOKEN validation.'
+              # Test the Git credential helper using a real input file. Feeding a
+              # multiline credential record through the PowerShell native pipeline
+              # can lose its protocol field on Windows PowerShell 5.1.
+              $credentialProbeFile = Join-Path $env:RUNNER_TEMP 'git-credential-probe.txt'
+              try {
+                [System.IO.File]::WriteAllText(
+                  $credentialProbeFile,
+                  "protocol=https`r`nhost=github.com`r`n`r`n",
+                  [System.Text.Encoding]::ASCII
+                )
+                $credentialProbeCommand = '"' + $git.Source + '" credential fill < "' + $credentialProbeFile + '"'
+                $credentialProbe = @(& $env:ComSpec /d /c $credentialProbeCommand 2>$null)
+                $credentialExitCode = $LASTEXITCODE
+                if ($credentialExitCode -ne 0 -or -not ($credentialProbe -match '^password=.+$')) {
+                  throw 'Git credential verification failed: the GitHub CLI helper did not return an HTTPS credential.'
+                }
+                $credentialProbe = $null
+              } finally {
+                Remove-Item -LiteralPath $credentialProbeFile -Force -ErrorAction SilentlyContinue
               }
-
-              # Verify Git receives a credential without printing the credential itself.
-              $credentialInput = [string]::Join([Environment]::NewLine, @('protocol=https', 'host=github.com', '')) + [Environment]::NewLine
-              $credentialProbe = $credentialInput | & $git.Source credential fill 2>$null
-              if ($LASTEXITCODE -ne 0 -or -not (@($credentialProbe) -match '^password=.+$')) {
-                throw 'Git credential verification failed: Git did not receive a GitHub HTTPS token from its configured helper.'
-              }
-              $credentialProbe = $null
-              $credentialInput = $null
 
               $id = (& $gh.Source api user --jq .id 2>$null | Out-String).Trim()
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($id)) {
                 throw 'Could not retrieve the authenticated GitHub user ID.'
               }
-              & $git.Source config --global user.name "$login"
+              & $git.Source config --global user.name "$storedLogin"
               if ($LASTEXITCODE -ne 0) { throw 'Could not set Git user.name.' }
-              & $git.Source config --global user.email "$id+$login@users.noreply.github.com"
+              & $git.Source config --global user.email "$id+$storedLogin@users.noreply.github.com"
               if ($LASTEXITCODE -ne 0) { throw 'Could not set Git user.email.' }
 
-              # Persist both names in runneradmin's user environment for RDP sessions.
-              [Environment]::SetEnvironmentVariable('GH_PAT', $env:GH_PAT, [EnvironmentVariableTarget]::User)
-              [Environment]::SetEnvironmentVariable('GH_TOKEN', $env:GH_PAT, [EnvironmentVariableTarget]::User)
-
-              $savedPat = [Environment]::GetEnvironmentVariable('GH_PAT', [EnvironmentVariableTarget]::User)
-              $savedToken = [Environment]::GetEnvironmentVariable('GH_TOKEN', [EnvironmentVariableTarget]::User)
-              if ($savedPat -cne $env:GH_PAT -or $savedToken -cne $env:GH_PAT) {
-                throw 'Could not persist GH_PAT and GH_TOKEN in runneradmin user environment.'
-              }
-
-              Write-Host "gh and git HTTPS credentials are verified for runneradmin ($login)."
-              Write-Host 'GH_PAT and GH_TOKEN are set for future runneradmin interactive sessions.'
+              $runAs = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+              Write-Host "Persisted GitHub CLI authentication and Git HTTPS credentials for $runAs ($storedLogin)."
+              Write-Host 'Authentication was verified after removing GH_TOKEN and GITHUB_TOKEN.'
             } catch {
+              Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
               Write-Warning ("Optional GH_PAT authentication failed; continuing desktop setup without gh/git authentication. " + $_.Exception.Message)
               exit 0
             }
