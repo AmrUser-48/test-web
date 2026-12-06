@@ -368,11 +368,7 @@ if (-not $RdpReady) { throw 'RDP port 3389 did not become available before the t
 # ============================================================
 
 $RdpUsername = '.\runneradmin'
-$CredTargets = @(
-    "TERMSRV/$RdpAddress"
-    "TERMSRV/$RemoteIp"
-) + @($RdpNames | ForEach-Object { "TERMSRV/$_" })
-$CredTargets = @($CredTargets | Select-Object -Unique)
+$CredTargets = @("TERMSRV/$RdpAddress")
 
 # Some client policies make Windows ignore saved RDP passwords entirely.
 foreach ($PolicyRoot in @(
@@ -381,13 +377,13 @@ foreach ($PolicyRoot in @(
 )) {
     $Policy = Get-ItemProperty -Path $PolicyRoot -Name DisablePasswordSaving -ErrorAction SilentlyContinue
     if ($Policy -and $Policy.DisablePasswordSaving -eq 1) {
-        Write-Warning "$PolicyRoot has DisablePasswordSaving=1; saved RDP credentials will be ignored."
+        throw "$PolicyRoot has DisablePasswordSaving=1; Windows is configured to ignore saved RDP credentials. Remove that policy before launching RDP."
     }
 }
 if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation' -Name RestrictCredentialsDelegation -ErrorAction SilentlyContinue).RestrictCredentialsDelegation -eq 1) {
     $AllowSaved = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation' -Name AllowSavedCredentials -ErrorAction SilentlyContinue).AllowSavedCredentials
     if ($AllowSaved -ne 1) {
-        Write-Warning 'Credential delegation policy is on and saved credentials are not allowed; RDP will prompt for the password.'
+        throw 'Credential delegation policy blocks saved credentials. Configure AllowSavedCredentials before launching RDP.'
     }
 }
 
@@ -404,12 +400,12 @@ if (Test-Path -LiteralPath $NtlmOnlyKey) {
     }
 }
 if (-not $NtlmOnlyAllowed) {
-    Write-Warning "Windows is not set to use saved passwords for TERMSRV/$RdpAddress (NTLM-only server). Remote Desktop will probably ask for the password. Fix once, from an elevated PowerShell: .\scripts\enable-rdp-saved-credentials.ps1"
+    throw "Windows is not allowed to send saved credentials to TERMSRV/$RdpAddress (NTLM-only server). Run .\scripts\enable-rdp-saved-credentials.ps1 once from an elevated PowerShell, then rerun this launcher."
 }
 try {
     $DeviceGuard = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
     if (@($DeviceGuard.SecurityServicesRunning) -contains 1) {
-        Write-Warning 'Windows Credential Guard is running; it blocks saved RDP credentials for NTLM-only servers, so the password prompt cannot be avoided on this PC unless Credential Guard is disabled.'
+        throw 'Windows Credential Guard is running and this launcher cannot verify that it will permit the saved NTLM RDP credential. Refusing to launch mstsc and cause a password prompt.'
     }
 } catch {
     # Device Guard info not available on this edition; nothing to report.
