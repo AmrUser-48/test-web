@@ -177,6 +177,32 @@ jobs:
       - name: Check out repo assets
         uses: actions/checkout@v4
 
+      - name: Start rclone X drive setup in the background
+        shell: powershell
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+          RCLONE_CONFIG_PASS: ${{ secrets.RCLONE_CONFIG_PASS }}
+          RCLONE_REMOTE: ${{ vars.RCLONE_REMOTE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG)) {
+            Write-Warning 'RCLONE_CONFIG is not set; skipping rclone X: setup.'
+            return
+          }
+
+          $bootstrap = Join-Path $env:GITHUB_WORKSPACE 'scripts\\rclone-bootstrap.ps1'
+          if (-not (Test-Path -LiteralPath $bootstrap)) {
+            throw "rclone bootstrap script not found: $bootstrap"
+          }
+
+          # Run installation and mount setup detached so desktop startup is not blocked.
+          $powerShellExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+          $arguments = '-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $bootstrap + '"'
+          $process = Start-Process -FilePath $powerShellExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          Write-Host "Started rclone/WinFsp setup in the background (PID $($process.Id))."
+          Write-Host 'Progress log: C:\\ProgramData\\Rclone\\rclone-bootstrap.log'
+          Write-Host 'X: will mount in runneradmin interactive sessions when setup completes.'
+
       - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
         shell: powershell
         run: |
