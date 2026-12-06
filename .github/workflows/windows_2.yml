@@ -179,6 +179,8 @@ jobs:
 
       - name: Check out repo assets
         uses: actions/checkout@v4
+        with:
+          ref: winrun
 
       - name: Start rclone X drive setup in the background
         shell: powershell
