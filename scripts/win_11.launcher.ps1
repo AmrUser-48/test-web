@@ -312,32 +312,23 @@ Assert-WorkflowActive
 if (-not $RemoteIp) { throw 'Timed out waiting for the Windows runner in Tailscale.' }
 Write-Host "Runner found at $RemoteIp."
 
-# mstsc looks up the saved RDP password by the address written in the .rdp
-# file. Windows already remembers this runner under its Tailscale name
-# (win-runner - see runneradmin.RDP), while every runner gets a new IP, so an
-# IP-based connection never matches that entry. Prefer the remembered name,
-# but only if it resolves to the runner discovered above: a stale offline node
-# can hold the name. Otherwise fall back to the IP.
-$RdpAddress = $RemoteIp
-$RdpNames = @()
-foreach ($Name in (@($HostName) + @($RemoteNames) |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        Select-Object -Unique)) {
-    try {
-        $Resolved = @([System.Net.Dns]::GetHostAddresses($Name) | ForEach-Object { $_.IPAddressToString })
-    } catch {
-        continue
-    }
-    if ($Resolved -contains $RemoteIp) {
-        $RdpNames += $Name
-        if ($RdpAddress -eq $RemoteIp) { $RdpAddress = $Name }
-    }
+# Use the fixed Tailscale name for every run so Windows always looks up the
+# same TERMSRV credential. If the name is stale or DNS is unavailable, stop
+# rather than silently switching to a new IP credential target.
+# Always use the stable Tailscale name. The runner receives a new tailnet IP
+# on later workflow runs, so connecting by IP creates a new TERMSRV credential
+# target and causes mstsc to ask for the password again.
+$RdpAddress = $HostName
+try {
+    $Resolved = @([System.Net.Dns]::GetHostAddresses($RdpAddress) | ForEach-Object { $_.IPAddressToString })
+} catch {
+    throw "The stable Tailscale name '$RdpAddress' does not resolve on this PC. Enable Tailscale MagicDNS; refusing to fall back to a changing IP and trigger an RDP password prompt."
 }
-if ($RdpAddress -eq $RemoteIp) {
-    Write-Host "No Tailscale name resolves to $RemoteIp; connecting by IP."
-} else {
-    Write-Host "Connecting as '$RdpAddress' (resolves to $RemoteIp) so the remembered RDP password is reused."
+if ($Resolved -notcontains $RemoteIp) {
+    throw "The stable Tailscale name '$RdpAddress' resolves to '$($Resolved -join ', ')', not this runner ($RemoteIp). Refusing an IP fallback that would bypass the saved RDP credential target."
 }
+$RdpNames = @($RdpAddress)
+Write-Host "Connecting as '$RdpAddress' (resolves to $RemoteIp); this matches the persistent TERMSRV credential target."
 
 # ============================================================
 # TCP READINESS
@@ -430,31 +421,24 @@ try {
 # IP, or under the name the IP reverse-resolves to. Save every variant so the
 # lookup always hits an entry.
 foreach ($CredTarget in $CredTargets) {
-    cmdkey.exe /delete:$CredTarget 2>$null | Out-Null
-    $TargetSaved = $false
-    foreach ($CredKind in @('/add', '/generic')) {
-        $CmdKeyOutput = cmdkey.exe "$($CredKind):$CredTarget" /user:$RdpUsername /pass:$RdpPassword 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0) { $TargetSaved = $true; break }
-        Write-Warning ("cmdkey {0} failed for {1}: {2}" -f $CredKind, $CredTarget, $CmdKeyOutput.Trim())
-    }
-    if (-not $TargetSaved) {
+    # Do not delete the existing credential first. If a write fails, preserve
+    # the last working password instead of guaranteeing an RDP prompt.
+    $CmdKeyOutput = cmdkey.exe "/generic:$CredTarget" "/user:$RdpUsername" "/pass:$RdpPassword" 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
         try {
             [RdpCredentialStore]::Save($CredTarget, $RdpUsername, $RdpPassword)
-            $TargetSaved = $true
-            Write-Warning "Saved credential for $CredTarget via CredWrite fallback (Generic type)."
         } catch {
-            Write-Warning "Could not save RDP credential for ${CredTarget}; Remote Desktop may prompt for the password. $($_.Exception.Message)"
+            throw "Could not save the RDP credential for $CredTarget. Existing credentials were left untouched. $($_.Exception.Message)"
         }
     }
-    if ($TargetSaved) { Write-Host "RDP credential saved for $CredTarget (user $RdpUsername)." }
+    $ListedCredential = cmdkey.exe "/list:$CredTarget" 2>&1 | Out-String
+    if ($ListedCredential -notmatch [regex]::Escape($CredTarget)) {
+        throw "RDP credential verification failed for $CredTarget. Refusing to launch mstsc and trigger a password prompt."
+    }
+    Write-Host "Persistent RDP credential verified for $CredTarget (user $RdpUsername)."
 }
 
-# Verify the entries mstsc may look up actually exist.
-foreach ($CredTarget in $CredTargets) {
-    if ((cmdkey.exe /list:$CredTarget 2>&1 | Out-String) -notmatch [regex]::Escape($CredTarget)) {
-        Write-Warning "Credential $CredTarget was not found after saving; Remote Desktop may prompt."
-    }
-}
+# Credential entries were verified immediately after writing above.
 
 $RdpFile = Join-Path $env:TEMP "github-runner-$RunId.rdp"
 $RdpSettings = @(
