@@ -206,7 +206,7 @@ jobs:
               Write-Host "Persisted GitHub CLI authentication and Git HTTPS credentials for $runAs ($storedLogin)."
               Write-Host "Shared GitHub CLI config: $ghConfigDir"
               Write-Host 'Verified gh auth and Git credential lookup with GH_TOKEN and GITHUB_TOKEN absent.'
-              Write-Host 'The PAT is stored in runneradmin profile hosts.yml; the file is protected by the profile directory ACL.'
+              Write-Host 'The PAT is stored in plain text in runneradmin profile hosts.yml so the RDP logon reads the same credentials.'
             } catch {
               Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
               Write-Warning ("Optional GH_PAT authentication failed; continuing desktop setup without gh/git authentication. " + $_.Exception.Message)
