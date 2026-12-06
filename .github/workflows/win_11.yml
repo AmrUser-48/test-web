@@ -211,8 +211,8 @@ jobs:
               Write-Host 'The PAT is stored in plain text in runneradmin profile hosts.yml so the RDP logon reads the same credentials.'
             } catch {
               Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
-              Write-Warning ("Optional GH_PAT authentication failed; continuing desktop setup without gh/git authentication. " + $_.Exception.Message)
-              exit 0
+              Write-Error ("GH_PAT authentication failed; desktop setup will continue, but gh/git authentication is unavailable. " + $_.Exception.Message)
+              exit 1
             }
           }
 
