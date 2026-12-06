@@ -10,7 +10,7 @@ name: win_11-test
 #   runs-on: [self-hosted, Windows, X64]
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: read
