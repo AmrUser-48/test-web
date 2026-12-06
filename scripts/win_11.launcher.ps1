@@ -205,7 +205,7 @@ function ConvertTo-DateTimeOffset {
 function Test-NtlmOnlySavedCredentialPolicy {
     param([Parameter(Mandatory = $true)][string]$Target)
 
-    $Root = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation'
+    $Root = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation'
     $Policy = Get-ItemProperty -LiteralPath $Root -ErrorAction SilentlyContinue
     if (-not $Policy -or
         [int]$Policy.AllowSavedCredentialsWhenNTLMOnly -ne 1 -or
@@ -237,7 +237,7 @@ function Ensure-NtlmOnlySavedCredentialPolicy {
 try {
     $ErrorActionPreference = 'Stop'
     $Target = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__TARGET_B64__'))
-    $Root = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation'
+    $Root = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation'
     $List = Join-Path $Root 'AllowSavedCredentialsWhenNTLMOnly'
 
     New-Item -Path $Root -Force | Out-Null
