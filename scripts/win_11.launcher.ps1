@@ -202,6 +202,88 @@ function ConvertTo-DateTimeOffset {
     return [DateTimeOffset]::MinValue
 }
 
+function Test-NtlmOnlySavedCredentialPolicy {
+    param([Parameter(Mandatory = $true)][string]$Target)
+
+    $Root = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation'
+    $Policy = Get-ItemProperty -LiteralPath $Root -ErrorAction SilentlyContinue
+    if (-not $Policy -or
+        [int]$Policy.AllowSavedCredentialsWhenNTLMOnly -ne 1 -or
+        [int]$Policy.ConcatenateDefaults_AllowSavedNTLMOnly -ne 1) {
+        return $false
+    }
+
+    $List = Join-Path $Root 'AllowSavedCredentialsWhenNTLMOnly'
+    if (-not (Test-Path -LiteralPath $List)) { return $false }
+
+    $Item = Get-Item -LiteralPath $List
+    foreach ($ValueName in $Item.GetValueNames()) {
+        if ([string]$Item.GetValue($ValueName) -eq "TERMSRV/$Target") { return $true }
+    }
+    return $false
+}
+
+function Ensure-NtlmOnlySavedCredentialPolicy {
+    param([Parameter(Mandatory = $true)][string]$Target)
+
+    if (Test-NtlmOnlySavedCredentialPolicy -Target $Target) {
+        Write-Host "Saved RDP credential delegation is already configured for TERMSRV/$Target."
+        return
+    }
+
+    Write-Host "Windows needs a one-time administrator approval to save RDP credentials for TERMSRV/$Target."
+    $TargetEncoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Target))
+    $SetupScriptTemplate = @'
+try {
+    $ErrorActionPreference = 'Stop'
+    $Target = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__TARGET_B64__'))
+    $Root = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CredentialsDelegation'
+    $List = Join-Path $Root 'AllowSavedCredentialsWhenNTLMOnly'
+
+    New-Item -Path $Root -Force | Out-Null
+    New-Item -Path $List -Force | Out-Null
+    New-ItemProperty -LiteralPath $Root -Name 'AllowSavedCredentialsWhenNTLMOnly' -PropertyType DWord -Value 1 -Force | Out-Null
+    New-ItemProperty -LiteralPath $Root -Name 'ConcatenateDefaults_AllowSavedNTLMOnly' -PropertyType DWord -Value 1 -Force | Out-Null
+
+    $Entry = "TERMSRV/$Target"
+    $Item = Get-Item -LiteralPath $List
+    $Existing = @{}
+    foreach ($Name in $Item.GetValueNames()) { $Existing[$Name] = [string]$Item.GetValue($Name) }
+
+    if ($Existing.Values -notcontains $Entry) {
+        $Index = 1
+        while ($Existing.ContainsKey([string]$Index)) { $Index++ }
+        New-ItemProperty -LiteralPath $List -Name ([string]$Index) -PropertyType String -Value $Entry | Out-Null
+    }
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+'@
+    $SetupScript = $SetupScriptTemplate.Replace('__TARGET_B64__', $TargetEncoded)
+    $EncodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($SetupScript))
+    $ElevatedPowerShell = Join-Path $PSHOME 'powershell.exe'
+
+    try {
+        $ElevatedProcess = Start-Process -FilePath $ElevatedPowerShell -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $EncodedCommand" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    } catch {
+        throw "The one-time administrator approval for saved RDP credentials was cancelled or failed. $($_.Exception.Message)"
+    }
+
+    if ($ElevatedProcess.ExitCode -ne 0) {
+        throw "The one-time saved-credential policy setup failed (exit code $($ElevatedProcess.ExitCode))."
+    }
+    if (-not (Test-NtlmOnlySavedCredentialPolicy -Target $Target)) {
+        throw "The Windows policy for TERMSRV/$Target was not present after administrator setup."
+    }
+
+    Write-Host "Windows now allows saved RDP credentials for TERMSRV/$Target."
+}
+
+# Configure the stable target before dispatching a workflow, so a missing local
+# Windows policy never starts a runner that cannot be connected to without a prompt.
+Ensure-NtlmOnlySavedCredentialPolicy -Target $RunnerHostName
+
 # ============================================================
 # CHECK LOCAL TOOLS AND GITHUB
 # ============================================================
@@ -400,7 +482,7 @@ if (Test-Path -LiteralPath $NtlmOnlyKey) {
     }
 }
 if (-not $NtlmOnlyAllowed) {
-    throw "Windows is not allowed to send saved credentials to TERMSRV/$RdpAddress (NTLM-only server). Run .\scripts\enable-rdp-saved-credentials.ps1 once from an elevated PowerShell, then rerun this launcher."
+    throw "Windows still does not allow saved credentials to TERMSRV/$RdpAddress after the launcher's one-time administrator setup."
 }
 $DeviceGuard = $null
 try {
