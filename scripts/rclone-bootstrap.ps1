@@ -60,7 +60,7 @@ try {
     $winFspVersion = '2.2.26323'
     $winFspMsi = Join-Path $Root ('winfsp-' + $winFspVersion + '.msi')
     $winFspUrl = 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi'
-    $winFspSha256 = '36CE01F9EEDBB6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19'
+    $winFspSha256 = '36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19'
     if (-not (Test-Path -LiteralPath $winFspMsi)) {
         Write-Log "Downloading WinFsp $winFspVersion."
         Invoke-WebRequest -Uri $winFspUrl -OutFile $winFspMsi -UseBasicParsing
@@ -130,9 +130,20 @@ try {
     $taskArguments = '-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $mountScript + '"'
     $action = New-ScheduledTaskAction -Execute $powershellExe -Argument $taskArguments
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
+    $triggers = @($trigger)
+    # Also remount when an RDP session reconnects (StateChange 3 = RemoteConnect),
+    # in case the mount process died while the session was disconnected. The mount
+    # script is idempotent and exits quietly if X: is already mounted.
+    try {
+        $stateClass = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskSessionStateChangeTrigger' -ErrorAction Stop
+        $reconnectTrigger = New-CimInstance -CimClass $stateClass -ClientOnly -Property @{ StateChange = 3; UserId = $identity; Enabled = $true }
+        $triggers += $reconnectTrigger
+    } catch {
+        Write-Log "Reconnect trigger unavailable; using logon trigger only. $($_.Exception.Message)"
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 
     Write-Log "Registered '$taskName' to mount $remoteSpec as X: when runneradmin logs on."
     try {

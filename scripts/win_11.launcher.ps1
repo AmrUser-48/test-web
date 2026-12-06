@@ -3,19 +3,12 @@
 # CONFIGURATION
 # ============================================================
 
-# Prompt for secrets at launch. Never commit a PAT or runner password.
+# Credentials are hardcoded below (no prompts). Replace the two PASTE_ values.
 $ErrorActionPreference = 'Stop'
-function ConvertFrom-SecureInput {
-    param([Parameter(Mandatory = $true)][Security.SecureString]$Value)
-    $Pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Value)
-    try {
-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Pointer)
-    } finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Pointer)
-    }
-}
-$GitHubToken = ConvertFrom-SecureInput (Read-Host 'GitHub PAT (needs Actions write/read access to this repository)' -AsSecureString)
-$RdpPassword = ConvertFrom-SecureInput (Read-Host 'RDP password (must exactly match repository secret VNC_PASSWORD)' -AsSecureString)
+# Put real values here ONLY in a local copy that is never committed: a PAT with
+# Actions access in git history is a leaked token, even in a private repo.
+$GitHubToken = 'PASTE_GITHUB_PAT_HERE'
+$RdpPassword = 'PASTE_RDP_PASSWORD_HERE'   # must exactly match repository secret VNC_PASSWORD
 
 $Repository = 'AmrUser-48/test-web'
 $Workflow   = 'win_11.yml'
@@ -39,7 +32,7 @@ $GitHubTimeoutSec = 30
 $RunnerHostName = 'win-runner'
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 if ([string]::IsNullOrWhiteSpace($GitHubToken) -or $GitHubToken -like 'PASTE_*') {
     throw 'A GitHub PAT is required.'
@@ -230,7 +223,7 @@ try {
 
 $Tailscale = Find-Executable @(
     "$env:ProgramFiles\Tailscale\tailscale.exe",
-    "$env:ProgramFiles(x86)\Tailscale\tailscale.exe",
+    "${env:ProgramFiles(x86)}\Tailscale\tailscale.exe",
     "$env:LOCALAPPDATA\Tailscale\tailscale.exe"
 )
 if (-not $Tailscale) { throw 'Tailscale executable not found.' }
@@ -407,6 +400,30 @@ if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDele
     }
 }
 
+# Saved passwords are NOT used for RDP servers that only offer NTLM/self-signed
+# certificate authentication (the runner) unless this policy lists the target.
+# Without it mstsc silently ignores the saved credential and asks for the password.
+$NtlmOnlyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation\AllowSavedCredentialsWhenNTLMOnly'
+$NtlmOnlyAllowed = $false
+if (Test-Path -LiteralPath $NtlmOnlyKey) {
+    $NtlmOnlyItem = Get-Item -LiteralPath $NtlmOnlyKey
+    foreach ($ValueName in $NtlmOnlyItem.GetValueNames()) {
+        $Entry = [string]$NtlmOnlyItem.GetValue($ValueName)
+        if ($Entry -eq 'TERMSRV/*' -or $Entry -eq "TERMSRV/$RdpAddress") { $NtlmOnlyAllowed = $true }
+    }
+}
+if (-not $NtlmOnlyAllowed) {
+    Write-Warning "Windows is not set to use saved passwords for TERMSRV/$RdpAddress (NTLM-only server). Remote Desktop will probably ask for the password. Fix once, from an elevated PowerShell: .\scripts\enable-rdp-saved-credentials.ps1"
+}
+try {
+    $DeviceGuard = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+    if (@($DeviceGuard.SecurityServicesRunning) -contains 1) {
+        Write-Warning 'Windows Credential Guard is running; it blocks saved RDP credentials for NTLM-only servers, so the password prompt cannot be avoided on this PC unless Credential Guard is disabled.'
+    }
+} catch {
+    # Device Guard info not available on this edition; nothing to report.
+}
+
 # mstsc looks up a Domain credential (cmdkey /add). A Generic credential is not
 # always used, which is why the password prompt kept appearing. Store Domain first.
 # mstsc may look the password up under the name in the .rdp file, under the
@@ -494,5 +511,6 @@ Start-Process -FilePath $Mstsc -ArgumentList ('"' + $RdpFile + '"')
 Write-Host ''
 Write-Host "Runner $RunId is ready."
 if ($RdpAddress -ne $RemoteIp) { Write-Host "RDP address: $RdpAddress ($RemoteIp)" } else { Write-Host "RDP address: $RdpAddress" }
-Write-Host 'Shared folder: not configured by win_11.yml.'
+Write-Host 'Rclone X: drive: mounts inside the remote desktop automatically at RDP logon (it is not exported to this PC).'
+Write-Host 'If X: is missing there, check C:\ProgramData\Rclone\rclone-bootstrap.log and rclone-mount.log on the runner.'
 Write-Host 'The GitHub Actions job keeps the remote server running.'

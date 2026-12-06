@@ -162,6 +162,39 @@ jobs:
           }
           Write-Host 'Tailscale DNS disabled on this runner; using the system resolver.'
 
+      - name: Check out repo assets
+        uses: actions/checkout@v4
+
+      # Started early (right after networking is up) so the WinFsp/rclone download,
+      # install and 'Rclone X Drive' logon task registration run in parallel with
+      # the RDP, theme and taskbar steps below. The task mounts X: in runneradmin's
+      # interactive session at RDP logon and again on RDP reconnect.
+      - name: Start rclone X drive setup in the background
+        shell: powershell
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+          RCLONE_CONFIG_PASS: ${{ secrets.RCLONE_CONFIG_PASS }}
+          RCLONE_REMOTE: ${{ vars.RCLONE_REMOTE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG)) {
+            Write-Warning 'RCLONE_CONFIG is not set; skipping rclone X: setup.'
+            return
+          }
+
+          $bootstrap = Join-Path $env:GITHUB_WORKSPACE 'scripts\rclone-bootstrap.ps1'
+          if (-not (Test-Path -LiteralPath $bootstrap)) {
+            throw "rclone bootstrap script not found: $bootstrap"
+          }
+
+          # Download/install in a detached process; do not hold up the desktop.
+          $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $arguments = '-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $bootstrap + '"'
+          $process = Start-Process -FilePath $powerShellExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          Write-Host "Started rclone/WinFsp setup in the background (PID $($process.Id))."
+          Write-Host 'Progress log: C:\ProgramData\Rclone\rclone-bootstrap.log'
+          Write-Host 'X: will mount in runneradmin interactive sessions when setup completes.'
+
       - name: Enable Remote Desktop using the existing VNC password
         shell: powershell
         run: |
@@ -276,35 +309,6 @@ jobs:
           $cmdArguments = '/d /s /c ""' + $npmCommand.Source + '" install -g @opencode/cli@latest >nul 2>&1"'
           $installer = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList $cmdArguments -WindowStyle Hidden -PassThru
           Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
-
-      - name: Check out repo assets
-        uses: actions/checkout@v4
-
-      - name: Start rclone X drive setup in the background
-        shell: powershell
-        env:
-          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
-          RCLONE_CONFIG_PASS: ${{ secrets.RCLONE_CONFIG_PASS }}
-          RCLONE_REMOTE: ${{ vars.RCLONE_REMOTE }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG)) {
-            Write-Warning 'RCLONE_CONFIG is not set; skipping rclone X: setup.'
-            return
-          }
-
-          $bootstrap = Join-Path $env:GITHUB_WORKSPACE 'scripts\rclone-bootstrap.ps1'
-          if (-not (Test-Path -LiteralPath $bootstrap)) {
-            throw "rclone bootstrap script not found: $bootstrap"
-          }
-
-          # Download/install in a detached process; do not hold up the desktop.
-          $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          $arguments = '-NoLogo -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $bootstrap + '"'
-          $process = Start-Process -FilePath $powerShellExe -ArgumentList $arguments -WindowStyle Hidden -PassThru
-          Write-Host "Started rclone/WinFsp setup in the background (PID $($process.Id))."
-          Write-Host 'Progress log: C:\ProgramData\Rclone\rclone-bootstrap.log'
-          Write-Host 'X: will mount in runneradmin interactive sessions when setup completes.'
 
       - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
         shell: powershell
@@ -441,6 +445,49 @@ jobs:
 
           Get-Process -Name explorer -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force }
           Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
+
+      - name: Report rclone X drive setup status
+        shell: powershell
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG)) {
+            Write-Host 'RCLONE_CONFIG is not set; no rclone setup to report on.'
+            return
+          }
+
+          # Never fails the job; it only makes a broken rclone setup visible.
+          $log = Join-Path $env:ProgramData 'Rclone\rclone-bootstrap.log'
+          $state = 'pending'
+          $deadline = [DateTime]::UtcNow.AddSeconds(180)
+          while ([DateTime]::UtcNow -lt $deadline) {
+            $text = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
+            if ($text -match 'Rclone background setup completed\.') { $state = 'ok'; break }
+            if ($text -match 'ERROR:') { $state = 'error'; break }
+            Start-Sleep -Seconds 3
+          }
+
+          if ($state -eq 'ok') {
+            Write-Host 'rclone/WinFsp setup finished; the Rclone X Drive task is registered.'
+            @(
+              '## Rclone X: drive'
+              ''
+              '- Setup finished. X: mounts automatically when you connect over RDP (and on RDP reconnect).'
+              '- Runner logs: C:\ProgramData\Rclone\rclone-bootstrap.log and rclone-mount.log'
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } elseif ($state -eq 'error') {
+            $errorLine = (Get-Content -LiteralPath $log | Where-Object { $_ -match 'ERROR:' } | Select-Object -Last 1)
+            Write-Host "::warning title=rclone X: setup failed::$errorLine"
+            @(
+              '## Rclone X: drive - SETUP FAILED'
+              ''
+              "- $errorLine"
+              '- Full log on the runner: C:\ProgramData\Rclone\rclone-bootstrap.log'
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } else {
+            Write-Host '::warning title=rclone X: setup still running::Bootstrap had not finished after 180s; check rclone-bootstrap.log on the runner.'
+          }
 
       - name: Keep Windows Server desktop available until the deadline
         shell: powershell
