@@ -42,9 +42,14 @@ jobs:
 
     steps:
       - name: Connect Runner To Tailscale
-        uses: tailscale/github-action@v4
+        uses: tailscale/github-action@v4.1.1
+        timeout-minutes: 3
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          # macOS: the default DNS override breaks Actions broker resolution
+          # on hosted mac runners (job wedges, logs/cancel unreachable).
+          # Keep the system resolver; MagicDNS name is not needed here.
+          args: --accept-dns=false
 
       - name: Show Runner Info
         run: |
