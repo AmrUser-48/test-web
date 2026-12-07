@@ -39,17 +39,27 @@ jobs:
       # Existing repo secret (same one win_11.yml uses for RDP/VNC).
       # Full value = Mac user password; legacy VNC password = first 8 chars.
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      # Non-secret variable: userspace tailscaled socket path.
+      TS_SOCKET: /tmp/tailscaled.sock
 
     steps:
-      - name: Connect Runner To Tailscale
-        uses: tailscale/github-action@v4.1.1
+      - name: Connect Runner To Tailscale (userspace)
         timeout-minutes: 3
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          # macOS: the default DNS override breaks Actions broker resolution
-          # on hosted mac runners (job wedges, logs/cancel unreachable).
-          # Keep the system resolver; MagicDNS name is not needed here.
-          args: --accept-dns=false
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          set -euo pipefail
+          # The tailscale/github-action builds Tailscale FROM SOURCE on macOS
+          # (clone + build_dist.sh), which wedged 15m+ on macos-latest.
+          # Homebrew bottle + userspace networking avoids the source build
+          # and the macOS system-extension approval prompt entirely.
+          brew install tailscale
+          nohup sudo tailscaled --tun=userspace-networking --socket="$TS_SOCKET" --state=mem: > /tmp/tailscaled.log 2>&1 &
+          for i in $(seq 1 30); do [ -S "$TS_SOCKET" ] && break; sleep 1; done
+          if [ ! -S "$TS_SOCKET" ]; then cat /tmp/tailscaled.log; exit 1; fi
+          sudo tailscale --socket="$TS_SOCKET" up --authkey="$TAILSCALE_AUTHKEY" --hostname=mac-runner --accept-dns=false
+          sudo tailscale --socket="$TS_SOCKET" ip -4
+          sudo tailscale --socket="$TS_SOCKET" status
 
       - name: Show Runner Info
         run: |
@@ -93,11 +103,13 @@ jobs:
         run: |
           echo ".........................................................."
           echo "Tailscale Access:"
-          echo "Tailscale IPv4: $(tailscale ip -4 | head -n 1)"
+          echo "Tailscale IPv4: $(sudo tailscale --socket="$TS_SOCKET" ip -4 | head -n 1)"
           python3 - <<'PY'
           import json
+          import os
           import subprocess
-          data = json.loads(subprocess.check_output(["tailscale", "status", "--json"], text=True))
+          sock = os.environ.get("TS_SOCKET", "/tmp/tailscaled.sock")
+          data = json.loads(subprocess.check_output(["sudo", "tailscale", f"--socket={sock}", "status", "--json"], text=True))
           dns_name = data.get("Self", {}).get("DNSName", "").rstrip(".")
           print(f"MagicDNS: {dns_name}")
           PY
