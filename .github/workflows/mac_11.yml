@@ -1,0 +1,110 @@
+name: mac_11
+# Free macOS GUI (VNC) runner via GitHub-hosted macOS + Tailscale.
+# Adapted from the codericstudio/mac-vnc-tailscale template
+# (tailscale/github-action + Apple Remote Desktop VNC on 5900).
+# Uses the NEWEST hosted macOS label (macos-latest) on purpose: retired
+# images (macos-11/12) are unusable for modern sign-ins (Google CAPTCHAs etc.).
+#
+# Secrets: NONE new. Reuses the repository secrets that win_11.yml already
+# uses: TAILSCALE_AUTHKEY and VNC_PASSWORD. Ordinary workflow variables
+# (env below) are not secrets and carry no credentials.
+# Connect from Windows with a VNC viewer (RealVNC/TigerVNC) to
+# <tailscale-ip>:5900 — mstsc.exe cannot speak to a Mac.
+# Session limit: hosted jobs cap at 360 minutes; cancel the run when done.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: macos-11
+  cancel-in-progress: true
+
+env:
+  # Non-secret workflow variables (safe to commit):
+  MAC_VNC_USER: runneradmin
+
+jobs:
+  macos-desktop:
+    name: Start macOS desktop (mac_11)
+    runs-on: macos-latest
+    timeout-minutes: 360
+    env:
+      # Existing repo secret (same one win_11.yml uses for RDP/VNC).
+      # Full value = Mac user password; legacy VNC password = first 8 chars.
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+
+    steps:
+      - name: Connect Runner To Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      - name: Show Runner Info
+        run: |
+          sw_vers
+          system_profiler SPHardwareDataType | head -n 20
+          sysctl -n machdep.cpu.brand_string
+          whoami
+          hostname
+
+      - name: Enable Remote Access (VNC + SSH)
+        run: |
+          set -euo pipefail
+          # Disable spotlight indexing to reduce background noise on the ephemeral runner.
+          sudo mdutil -i off -a || true
+          # Create (or update) the known GUI admin user. Password comes from the
+          # existing VNC_PASSWORD repo secret — no new secret introduced.
+          if ! id -u "$MAC_VNC_USER" >/dev/null 2>&1; then
+            sudo dscl . -create /Users/$MAC_VNC_USER
+            sudo dscl . -create /Users/$MAC_VNC_USER UserShell /bin/bash
+            sudo dscl . -create /Users/$MAC_VNC_USER RealName Runner_Admin
+            sudo dscl . -create /Users/$MAC_VNC_USER UniqueID 1001
+            sudo dscl . -create /Users/$MAC_VNC_USER PrimaryGroupID 80
+            sudo dscl . -create /Users/$MAC_VNC_USER NFSHomeDirectory /Users/$MAC_VNC_USER
+            sudo dscl . -passwd /Users/$MAC_VNC_USER "$VNC_PASSWORD"
+            sudo createhomedir -c -u "$MAC_VNC_USER" > /dev/null || true
+            sudo dscl . -append /Groups/admin GroupMembership "$MAC_VNC_USER"
+          else
+            sudo dscl . -passwd /Users/$MAC_VNC_USER "$VNC_PASSWORD"
+          fi
+          # Enable legacy VNC access on the default port (5900).
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate -configure -allowAccessFor -allUsers -privs -all
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -configure -clientopts -setvnclegacy -vnclegacy yes
+          printf %s "$VNC_PASSWORD" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"}; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent -console || true
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate || true
+          # Remote Login (SSH) over the tailnet as well; non-fatal if policy blocks it.
+          sudo systemsetup -setremotelogin on || true
+          echo "VNC enabled on port 5900. SSH (Remote Login) requested on port 22."
+
+      - name: Print VNC Details
+        run: |
+          echo ".........................................................."
+          echo "Tailscale Access:"
+          echo "Tailscale IPv4: $(tailscale ip -4 | head -n 1)"
+          python3 - <<'PY'
+          import json
+          import subprocess
+          data = json.loads(subprocess.check_output(["tailscale", "status", "--json"], text=True))
+          dns_name = data.get("Self", {}).get("DNSName", "").rstrip(".")
+          print(f"MagicDNS: {dns_name}")
+          PY
+          echo "VNC Address: <Tailscale IPv4 or MagicDNS above>:5900"
+          echo "Screen Sharing user: $MAC_VNC_USER"
+          echo "Password: the repo VNC_PASSWORD secret (full value for user login; first 8 chars as legacy VNC-only password)"
+          echo "SSH: ssh $MAC_VNC_USER@<Tailscale IPv4>"
+
+      - name: Keep Mac desktop available
+        run: |
+          echo "Mac desktop is available over Tailscale VNC (port 5900) until the job timeout (360 min) or cancellation."
+          while true; do
+            date
+            sleep 60
+          done
