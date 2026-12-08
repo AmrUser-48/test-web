@@ -8,12 +8,30 @@ name: win_11-2
 # themes) would not work reliably. For a real Windows 11 desktop, use a
 # self-hosted Windows 11 runner, for example:
 #   runs-on: [self-hosted, Windows, X64]
+# Location gate (first step): the runner's Azure region is checked via IMDS.
+# Europe -> continue desktop setup. Outside Europe -> skip all setup, end in
+# ~1 minute to save Free-plan minutes, and automatically dispatch the next
+# attempt (chained workflow_dispatch runs, attempt counter passed as input),
+# up to max_attempts total tries (default 20). IMDS unavailable -> continue
+# anyway (check 'tailscale ping win-runner-2' from Ukraine, cancel if >100 ms).
 
 on:
   workflow_dispatch:
+    inputs:
+      attempt:
+        description: 'Auto-rerun attempt (managed automatically; 1 = manual start)'
+        required: true
+        default: '1'
+        type: string
+      max_attempts:
+        description: 'Maximum total location attempts before giving up'
+        required: true
+        default: '20'
+        type: string
 
 permissions:
   contents: read
+  actions: write # location probe dispatches the next attempt when too far away
 
 defaults:
   run:
@@ -33,7 +51,92 @@ jobs:
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
 
     steps:
+      - name: Check runner location (closest to Ukraine?)
+        id: location-check
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_ATTEMPT: ${{ inputs.attempt }}
+          AUTO_MAX_ATTEMPTS: ${{ inputs.max_attempts }}
+          AUTO_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $loc = ''
+          try {
+            $raw = & curl.exe -s --noproxy '*' --max-time 5 -H 'Metadata:true' 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-01-01&format=text' 2>$null
+            if ($raw) { $loc = (($raw | Out-String).Trim()).ToLowerInvariant() }
+          } catch {
+            Write-Warning "Azure IMDS location check failed: $($_.Exception.Message)"
+          }
+
+          $euRegex = '^(westeurope|northeurope|germany|france|sweden|switzerland|uk|norway|austria|poland|denmark|spain|italy|malaga)'
+          $close = $false
+          $attempt = 1
+          if (-not [int]::TryParse("$env:AUTO_ATTEMPT", [ref]$attempt)) { $attempt = 1 }
+          if ($attempt -lt 1) { $attempt = 1 }
+          $maxAttempts = 20
+          if (-not [int]::TryParse("$env:AUTO_MAX_ATTEMPTS", [ref]$maxAttempts)) { $maxAttempts = 20 }
+          if ($maxAttempts -lt 1) { $maxAttempts = 1 }
+          if ([string]::IsNullOrWhiteSpace($loc)) {
+            # Never block the desktop on a failed probe: continue and let the
+            # user judge by real latency (tailscale ping) from Ukraine.
+            $close = $true
+            $verdict = 'unknown (IMDS unavailable) - continuing anyway. From Ukraine run: tailscale ping win-runner-2 - cancel manually if >100 ms.'
+            Write-Warning 'Could not determine Azure location; continuing setup.'
+          } elseif ($loc -match $euRegex) {
+            $close = $true
+            $verdict = 'Europe - close enough to Ukraine, continuing desktop setup.'
+          } else {
+            $close = $false
+            $verdict = 'outside Europe - too far from Ukraine, ending here to save Free-plan minutes.'
+          }
+
+          if (-not $close) {
+            # Too far: chain the next attempt as a fresh workflow_dispatch run
+            # (new run = new VM = new location draw), until maxAttempts is hit.
+            # workflow_dispatch is the one event GITHUB_TOKEN may trigger.
+            if ($attempt -lt $maxAttempts) {
+              $nextAttempt = $attempt + 1
+              $verdict += " Auto-rerunning: dispatching attempt $nextAttempt of $maxAttempts."
+              try {
+                $refName = $env:AUTO_REF_NAME
+                if ([string]::IsNullOrWhiteSpace($refName)) { $refName = $env:GITHUB_REF_NAME }
+                $payload = @{
+                  ref    = $refName
+                  inputs = @{
+                    attempt      = "$nextAttempt"
+                    max_attempts = "$maxAttempts"
+                  }
+                } | ConvertTo-Json -Depth 5
+                $payloadFile = Join-Path $env:RUNNER_TEMP 'win11-2-next-attempt.json'
+                [System.IO.File]::WriteAllText($payloadFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+                & gh api --method POST "repos/$env:GITHUB_REPOSITORY/actions/workflows/win_11-2.yml/dispatches" --input $payloadFile
+                if ($LASTEXITCODE -ne 0) { throw "gh dispatch failed with exit code $LASTEXITCODE" }
+                Write-Host "Dispatched attempt $nextAttempt of $maxAttempts on ref $refName."
+              } catch {
+                Write-Warning "Could not dispatch attempt $($attempt + 1): $($_.Exception.Message) Start the workflow manually to try again."
+                $verdict += ' Automatic rerun dispatch FAILED - start the workflow manually to try again.'
+              }
+            } else {
+              $verdict += " Reached max attempts ($attempt of $maxAttempts) - giving up. Start the workflow manually to try again."
+            }
+          }
+
+          Write-Host "Azure location: $loc"
+          Write-Host "Location verdict: $verdict"
+          "close=$($close.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "azure_location=$loc" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          @(
+            '## Runner location check'
+            ''
+            "- Azure location: $loc"
+            "- Attempt: $attempt of $maxAttempts (auto-rerun while outside Europe)"
+            "- Verdict: $verdict"
+            '- Check real latency from Ukraine with: tailscale ping win-runner-2'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Validate secrets and record the desktop deadline
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -53,6 +156,7 @@ jobs:
 
 
       - name: Hide Hosted Compute Agent window
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         continue-on-error: true
         run: |
@@ -94,6 +198,7 @@ jobs:
             Write-Warning 'No visible Hosted Compute Agent main window was found; no process was terminated.'
           }
       - name: Connect Windows Server to private Tailscale network
+        if: steps.location-check.outputs.close == 'true'
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
@@ -103,6 +208,7 @@ jobs:
           hostname: win-runner-2
 
       - name: Preserve system DNS for GitHub and Tailscale reliability
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -114,6 +220,7 @@ jobs:
           Write-Host 'Tailscale DNS disabled on this runner; using the system resolver.'
 
       - name: Check out repo assets
+        if: steps.location-check.outputs.close == 'true'
         uses: actions/checkout@v4
         with:
           # Don't leave the read-only GITHUB_TOKEN in the workspace's git config;
@@ -121,6 +228,7 @@ jobs:
           persist-credentials: false
 
       - name: Authenticate gh and git with GH_PAT
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         continue-on-error: true
         env:
@@ -221,6 +329,7 @@ jobs:
       # the RDP, theme and taskbar steps below. The task mounts X: in runneradmin's
       # interactive session at RDP logon and again on RDP reconnect.
       - name: Start rclone X drive setup in the background
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         env:
           RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
@@ -247,6 +356,7 @@ jobs:
           Write-Host 'X: will mount in runneradmin interactive sessions when setup completes.'
 
       - name: Enable Remote Desktop using the existing VNC password
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -345,6 +455,7 @@ jobs:
           Write-Host "RDP is listening on $($ip):3389; using the existing VNC_PASSWORD secret."
 
       - name: Start OpenCode CLI install in the background
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -362,6 +473,7 @@ jobs:
           Write-Host "Started background OpenCode CLI install via npm.cmd (PID $($installer.Id)); setup continues without waiting."
 
       - name: Configure desktop appearance, Kyiv timezone, and keyboard layouts
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -430,6 +542,7 @@ jobs:
           Write-Warning 'A sign-out/sign-in may be required for all visual changes to take effect.'
 
       - name: Configure taskbar (captured from the working desktop)
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -498,7 +611,7 @@ jobs:
           Write-Host 'Taskbar: small icons, never combine, animations off, bottom, auto-hide off.'
 
       - name: Report rclone X drive setup status
-        if: always()
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         env:
           RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
@@ -533,6 +646,7 @@ jobs:
             Write-Warning 'rclone bootstrap has not written a completion or error marker yet; it continues in the background. Check rclone-bootstrap.log on the runner.'
           }
       - name: Keep Windows Server desktop available until the deadline
+        if: steps.location-check.outputs.close == 'true'
         shell: powershell
         run: |
           $deadline = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:DESKTOP_DEADLINE_UNIX)
