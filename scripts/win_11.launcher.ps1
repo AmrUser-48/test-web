@@ -366,8 +366,8 @@ while ((Get-Date) -lt $Deadline -and -not $RemoteIp) {
         foreach ($Peer in $Status.Peer.PSObject.Properties) {
             $Device = $Peer.Value
 
-            # Match the exact run-specific test hostname, or the configured
-            # production hostname (including Tailscale's suffix if one is needed).
+            # Match the fixed test hostname, or the configured production hostname
+            # (including Tailscale's suffix if one is needed).
             # Check both HostName and the MagicDNS label.
             $ShortNames = @($Device.HostName, (([string]$Device.DNSName -split '\.')[0])) |
                 Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
