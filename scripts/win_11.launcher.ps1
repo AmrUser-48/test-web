@@ -284,7 +284,7 @@ try {
 
 # Configure the RDP credential delegation target before dispatching, so a missing local
 # Windows policy never starts a runner that cannot be connected to without a prompt.
-$CredentialPolicyTarget = if ($Workflow -eq 'win_11-test.yml') { "$RunnerHostName-*" } else { $RunnerHostName }
+$CredentialPolicyTarget = $RunnerHostName
 Ensure-NtlmOnlySavedCredentialPolicy -Target $CredentialPolicyTarget
 
 # ============================================================
@@ -344,16 +344,8 @@ while ((Get-Date) -lt $Deadline -and -not $Run) {
 if (-not $Run) { throw 'Could not identify the newly started workflow run.' }
 
 $RunId = [string]$Run.id
-# The production workflow uses its fixed hostname. The test workflow gets a unique
-# hostname per run and attempt, avoiding stale MagicDNS records from earlier runners.
+# Both workflows use their fixed Tailscale hostnames.
 $HostName = $RunnerHostName
-if ($Workflow -eq 'win_11-test.yml') {
-    $RunAttempt = 1
-    if ($Run.PSObject.Properties.Name -contains 'run_attempt' -and [int]$Run.run_attempt -gt 0) {
-        $RunAttempt = [int]$Run.run_attempt
-    }
-    $HostName = "$RunnerHostName-$RunId-$RunAttempt"
-}
 Write-Host "Workflow run: $RunId"
 Write-Host "Waiting for Tailscale device: $HostName"
 Assert-WorkflowActive
@@ -506,7 +498,7 @@ if ($DeviceGuard -and @($DeviceGuard.SecurityServicesRunning) -contains 1) {
 }
 
 # RDP uses a TERMSRV generic credential for the exact Tailscale name used in the .rdp file.
-# The test launcher uses a run-specific hostname covered by its scoped wildcard policy.
+# The test launcher uses the fixed win-runner-test hostname.
 foreach ($CredTarget in $CredTargets) {
     # Do not delete the existing credential first. If a write fails, preserve
     # the last working password instead of guaranteeing an RDP prompt.
