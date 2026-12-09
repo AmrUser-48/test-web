@@ -414,8 +414,6 @@ jobs:
 
               # Store the login in hosts.yml rather than the Windows credential
               # vault. This makes it available to gh.exe in the later RDP logon.
-              Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
-              Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
               # Send the PAT directly to stdin; do not pass it through a PowerShell pipeline.
               Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
@@ -457,10 +455,6 @@ jobs:
               } finally {
                 $process.Dispose()
               }
-              if ($LASTEXITCODE -ne 0) {
-                throw "gh auth login --with-token --insecure-storage failed (exit code $LASTEXITCODE)."
-              }
-
               $hostsFile = Join-Path $ghConfigDir 'hosts.yml'
               if (-not (Test-Path -LiteralPath $hostsFile -PathType Leaf)) {
                 throw "GitHub CLI did not create the shared hosts.yml file at $hostsFile."
