@@ -131,7 +131,7 @@ jobs:
 
           try {
             $tailscale = Get-Command tailscale -ErrorAction Stop
-            $pingOutput = @(& $tailscale.Source ping --c=3 $env:TAILSCALE_TARGET_IP 2>&1)
+            $pingOutput = @(& $tailscale.Source ping --c=8 $env:TAILSCALE_TARGET_IP 2>&1)
             $pingExitCode = $LASTEXITCODE
           } catch {
             $pingOutput = @($_.Exception.Message)
