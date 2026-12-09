@@ -109,5 +109,62 @@ jobs:
           foreach ($cpuLine in $cpuSummaryLines) { $summaryLines += "- CPU: $cpuLine" }
           $summaryLines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-          # Keep each VM alive briefly so the 18 independent allocations can overlap.
+          Write-Host 'Runner location and CPU details recorded.'
+
+      - name: Connect runner to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: lp-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.probe }}
+          log-mode: normal
+
+      - name: Ping jeroen-pc over Tailscale
+        shell: powershell
+        env:
+          PROBE_NUMBER: ${{ matrix.probe }}
+          TAILSCALE_TARGET_NAME: jeroen-pc
+          TAILSCALE_TARGET_IP: 100.125.187.14
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $pingOutput = @()
+          $pingExitCode = 127
+
+          try {
+            $tailscale = Get-Command tailscale -ErrorAction Stop
+            $pingOutput = @(& $tailscale.Source ping --c=3 $env:TAILSCALE_TARGET_IP 2>&1)
+            $pingExitCode = $LASTEXITCODE
+          } catch {
+            $pingOutput = @($_.Exception.Message)
+            $pingExitCode = 127
+          }
+
+          foreach ($line in $pingOutput) {
+            Write-Host ([string]$line)
+          }
+
+          $pingStatus = if ($pingExitCode -eq 0) { 'success' } else { 'failed' }
+          Write-Host "TAILSCALE_TARGET: $env:TAILSCALE_TARGET_NAME ($env:TAILSCALE_TARGET_IP)"
+          Write-Host "TAILSCALE_PING_STATUS: $pingStatus"
+          Write-Host "TAILSCALE_PING_EXIT_CODE: $pingExitCode"
+
+          $summaryLines = @(
+            "## Tailscale ping to $($env:TAILSCALE_TARGET_NAME)"
+            ''
+            "- Probe: $($env:PROBE_NUMBER) / 18"
+            "- Target: $($env:TAILSCALE_TARGET_IP)"
+            "- Status: **$pingStatus**"
+            "- Exit code: $pingExitCode"
+          )
+          foreach ($line in $pingOutput) {
+            $summaryLines += "- $([string]$line)"
+          }
+          $summaryLines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          if ($pingExitCode -ne 0) {
+            Write-Warning "Tailscale ping to $env:TAILSCALE_TARGET_NAME failed; this probe remains non-fatal so all 18 results are collected."
+          }
+
+      - name: Hold allocation for overlapping sample
+        shell: powershell
+        run: |
           Start-Sleep -Seconds 90
