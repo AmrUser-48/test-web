@@ -1,15 +1,12 @@
 name: mac_11
-# Free macOS GUI (VNC) runner via GitHub-hosted macOS + Tailscale.
-# Adapted from the codericstudio/mac-vnc-tailscale template
-# (tailscale/github-action + Apple Remote Desktop VNC on 5900).
-# Uses the NEWEST hosted macOS label (macos-latest) on purpose: retired
-# images (macos-11/12) are unusable for modern sign-ins (Google CAPTCHAs etc.).
+# GitHub-hosted macOS runner with Tailscale SSH and best-effort Apple VNC.
+# Tailscale uses its normal macOS utun interface; userspace-proxy mode cannot
+# expose ordinary host TCP listeners such as sshd/Apple Remote Desktop.
 #
-# Secrets: NONE new. Reuses the repository secrets that win_11.yml already
-# uses: TAILSCALE_AUTHKEY and VNC_PASSWORD. Ordinary workflow variables
-# (env below) are not secrets and carry no credentials.
-# Connect from Windows with a VNC viewer (RealVNC/TigerVNC) to
-# <tailscale-ip>:5900 — mstsc.exe cannot speak to a Mac.
+# Secrets: reuses TAILSCALE_AUTHKEY and VNC_PASSWORD.
+# Windows 7 can use a compatible Tailscale client and SSH/VNC viewer, but its
+# Tailscale client is legacy. Apple VNC full-control permissions are restricted
+# by modern macOS and cannot be granted by kickstart alone.
 # Session limit: hosted jobs cap at 360 minutes; cancel the run when done.
 
 on:
@@ -36,30 +33,19 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 360
     env:
-      # Existing repo secret (same one win_11.yml uses for RDP/VNC).
-      # Full value = Mac user password; legacy VNC password = first 8 chars.
+      # Existing repository secret. Full value is the Mac account password;
+      # Apple's legacy VNC password uses only the first 8 characters.
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
-      # Non-secret variable: userspace tailscaled socket path.
-      TS_SOCKET: /tmp/tailscaled.sock
 
     steps:
-      - name: Connect Runner To Tailscale (userspace)
+      - name: Connect Runner To Tailscale (native utun)
+        uses: tailscale/github-action@v4.1.1
         timeout-minutes: 3
-        env:
-          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-        run: |
-          set -euo pipefail
-          # The tailscale/github-action builds Tailscale FROM SOURCE on macOS
-          # (clone + build_dist.sh), which wedged 15m+ on macos-latest.
-          # Homebrew bottle + userspace networking avoids the source build
-          # and the macOS system-extension approval prompt entirely.
-          brew install tailscale
-          nohup sudo tailscaled --tun=userspace-networking --socket="$TS_SOCKET" --state=mem: > /tmp/tailscaled.log 2>&1 &
-          for i in $(seq 1 30); do [ -S "$TS_SOCKET" ] && break; sleep 1; done
-          if [ ! -S "$TS_SOCKET" ]; then cat /tmp/tailscaled.log; exit 1; fi
-          sudo tailscale --socket="$TS_SOCKET" up --authkey="$TAILSCALE_AUTHKEY" --hostname=mac-runner --accept-dns=false
-          sudo tailscale --socket="$TS_SOCKET" ip -4
-          sudo tailscale --socket="$TS_SOCKET" status
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          # Preserve the runner's system DNS. Use normal macOS utun networking
+          # so incoming tailnet connections can reach sshd and the VNC listener.
+          args: --accept-dns=false --hostname=mac-runner
 
       - name: Show Runner Info
         run: |
@@ -95,32 +81,66 @@ jobs:
           printf %s "$VNC_PASSWORD" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA"}; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt > /dev/null
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent -console || true
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate || true
-          # Remote Login (SSH) over the tailnet as well; non-fatal if policy blocks it.
-          sudo systemsetup -setremotelogin on || true
-          echo "VNC enabled on port 5900. SSH (Remote Login) requested on port 22."
+
+          # Enable SSH as the dependable remote shell. Unlike VNC screen capture,
+          # SSH does not require macOS Screen Recording / Accessibility consent.
+          sudo systemsetup -setremotelogin on
+          remote_login="$(sudo systemsetup -getremotelogin)"
+          if [[ "$remote_login" != *"On"* ]]; then
+            echo "::error::macOS Remote Login did not enable: $remote_login"
+            exit 1
+          fi
+
+          ssh_ready=0
+          for i in $(seq 1 20); do
+            if nc -z -w 2 127.0.0.1 22; then
+              ssh_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ssh_ready" != 1 ]]; then
+            echo "::error::sshd is not listening on TCP port 22."
+            sudo launchctl print system/com.openssh.sshd 2>&1 | tail -40 || true
+            exit 1
+          fi
+
+          if nc -z -w 2 127.0.0.1 5900; then
+            echo "Apple VNC TCP listener is present on port 5900."
+          else
+            echo "::warning::Apple VNC is not listening on TCP port 5900."
+          fi
+          echo "SSH is listening on TCP port 22. Apple VNC listener status is checked separately."
 
       - name: Print VNC Details
         run: |
           echo ".........................................................."
           echo "Tailscale Access:"
-          echo "Tailscale IPv4: $(sudo tailscale --socket="$TS_SOCKET" ip -4 | head -n 1)"
+          TAILSCALE_IP="$(tailscale ip -4 | head -n 1)"
+          if [[ -z "$TAILSCALE_IP" ]]; then
+            echo "::error::Tailscale did not return an IPv4 address."
+            exit 1
+          fi
           python3 - <<'PY'
           import json
-          import os
           import subprocess
-          sock = os.environ.get("TS_SOCKET", "/tmp/tailscaled.sock")
-          data = json.loads(subprocess.check_output(["sudo", "tailscale", f"--socket={sock}", "status", "--json"], text=True))
+          data = json.loads(subprocess.check_output(["tailscale", "status", "--json"], text=True))
           dns_name = data.get("Self", {}).get("DNSName", "").rstrip(".")
           print(f"MagicDNS: {dns_name}")
           PY
-          echo "VNC Address: <Tailscale IPv4 or MagicDNS above>:5900"
-          echo "Screen Sharing user: $MAC_VNC_USER"
-          echo "Password: the repo VNC_PASSWORD secret (full value for user login; first 8 chars as legacy VNC-only password)"
-          echo "SSH: ssh $MAC_VNC_USER@<Tailscale IPv4>"
+          echo "Tailscale IPv4: $TAILSCALE_IP"
+          echo "SSH: $MAC_VNC_USER@$TAILSCALE_IP:22 (password: full VNC_PASSWORD)"
+          if nc -z -w 2 127.0.0.1 5900; then
+            echo "VNC TCP listener: open on $TAILSCALE_IP:5900"
+          else
+            echo "VNC TCP listener: not open"
+          fi
+          echo "IMPORTANT: macOS may still deny screen capture or input control; an open VNC port alone does not prove an interactive desktop."
 
       - name: Keep Mac desktop available
         run: |
-          echo "Mac desktop is available over Tailscale VNC (port 5900) until the job timeout (360 min) or cancellation."
+          echo "macOS remote shell is available over Tailscale SSH (port 22) until the job timeout (360 min) or cancellation."
+          echo "VNC may be limited by Apple's Screen Recording and Screen Control permissions."
           while true; do
             date
             sleep 60
