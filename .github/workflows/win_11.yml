@@ -33,6 +33,155 @@ jobs:
       VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
 
     steps:
+      - name: Import repository Actions variables into Windows environment
+        shell: powershell
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            throw 'GH_PAT is required to read repository Actions variables.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) {
+            throw 'GITHUB_REPOSITORY is unavailable.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_ENV) -or -not (Test-Path -LiteralPath $env:GITHUB_ENV -PathType Leaf)) {
+            throw 'GITHUB_ENV is unavailable; cannot export variables to later workflow steps.'
+          }
+
+          # Read every repository Actions variable using the existing GH_PAT.
+          # Classic PAT: repo scope. Fine-grained PAT: Variables (read).
+          $headers = @{
+            Authorization = "Bearer $($env:GH_PAT.Trim())"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2026-03-10'
+          }
+          $apiBase = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/variables"
+          $allVariables = New-Object System.Collections.ArrayList
+          $page = 1
+          $totalCount = 0
+          do {
+            $uri = "$apiBase?per_page=30&page=$page"
+            try {
+              $response = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -UseBasicParsing
+            } catch {
+              throw "Could not list repository Actions variables on page $page. Check GH_PAT repository access and Variables: read permission (fine-grained) or repo scope (classic). API error: $($_.Exception.Message)"
+            }
+            if ($null -eq $response.total_count) {
+              throw 'GitHub returned an unexpected response while listing repository Actions variables.'
+            }
+            $totalCount = [int]$response.total_count
+            $pageCount = 0
+            foreach ($variable in $response.variables) {
+              [void]$allVariables.Add($variable)
+              $pageCount++
+            }
+            if ($allVariables.Count -lt $totalCount -and $pageCount -eq 0) {
+              throw 'GitHub variable pagination ended before all repository variables were returned.'
+            }
+            $page++
+          } while ($allVariables.Count -lt $totalCount)
+
+          if ($allVariables.Count -ne $totalCount) {
+            throw "GitHub reported $totalCount repository variables but returned $($allVariables.Count)."
+          }
+
+          # Protect Windows and GitHub Actions-owned environment names.
+          $protectedNames = @(
+            'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
+            'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+            'PROGRAMDATA', 'PROGRAMFILES', 'PSMODULEPATH', 'OS', 'COMPUTERNAME',
+            'USERNAME', 'USERDOMAIN', 'SESSIONNAME', 'NUMBER_OF_PROCESSORS',
+            'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_LEVEL',
+            'PROCESSOR_REVISION', 'LOGONSERVER', 'PUBLIC', 'ALLUSERSPROFILE',
+            'GH_PAT', 'GH_TOKEN', 'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH',
+            'GITHUB_STEP_SUMMARY', 'NODE_OPTIONS'
+          )
+
+          $envFileContent = New-Object System.Text.StringBuilder
+          $importedNames = New-Object System.Collections.ArrayList
+          $skipped = 0
+          foreach ($variable in $allVariables) {
+            $name = [string]$variable.name
+            $value = [string]$variable.value
+
+            if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+              Write-Warning "Skipping repository variable with invalid Windows environment name: '$name'."
+              $skipped++
+              continue
+            }
+            if ($name -match '^(GITHUB_|RUNNER_|ACTIONS_)' -or $protectedNames -contains $name) {
+              Write-Warning "Skipping protected environment variable name '$name'."
+              $skipped++
+              continue
+            }
+            if ($value.IndexOf([char]0) -ge 0) {
+              throw "Repository variable '$name' contains a null character and cannot be used as a Windows environment variable."
+            }
+
+            try {
+              # Machine/User registry scopes survive later RDP logons.
+              [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::Machine)
+              [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::User)
+              [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::Process)
+            } catch {
+              throw "Could not persist repository variable '$name' to Windows Machine/User/Process scopes: $($_.Exception.Message)"
+            }
+
+            # GITHUB_ENV exposes variables to subsequent GitHub Actions steps.
+            if ($value.Contains("`r") -or $value.Contains("`n")) {
+              $delimiter = 'GHVAR_' + [Guid]::NewGuid().ToString('N')
+              while ($value.Contains($delimiter)) {
+                $delimiter = 'GHVAR_' + [Guid]::NewGuid().ToString('N')
+              }
+              [void]$envFileContent.Append($name + '<<' + $delimiter + "`r`n")
+              [void]$envFileContent.Append($value)
+              [void]$envFileContent.Append("`r`n" + $delimiter + "`r`n")
+            } else {
+              [void]$envFileContent.Append($name + '=' + $value + "`r`n")
+            }
+            [void]$importedNames.Add($name)
+          }
+
+          if ($envFileContent.Length -gt 0) {
+            [System.IO.File]::AppendAllText(
+              $env:GITHUB_ENV,
+              $envFileContent.ToString(),
+              [System.Text.UTF8Encoding]::new($false)
+            )
+          }
+
+          # Notify running Windows applications (including Explorer/RDP desktop)
+          # that the persistent environment registry values changed.
+          Add-Type -Namespace RunnerEnvironment -Name NativeEnvironmentBroadcast -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+          public static extern System.IntPtr SendMessageTimeout(
+            System.IntPtr hWnd, uint Msg, System.IntPtr wParam, string lParam,
+            uint fuFlags, uint uTimeout, out System.IntPtr lpdwResult
+          );
+          '@
+          $broadcastResult = [IntPtr]::Zero
+          $broadcastStatus = [RunnerEnvironment.NativeEnvironmentBroadcast]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$broadcastResult
+          )
+          if ($broadcastStatus -eq [IntPtr]::Zero) {
+            Write-Warning 'Windows did not acknowledge the environment-change broadcast; registry values were still persisted.'
+          }
+
+          $nvidiaNames = @($importedNames | Where-Object { $_ -match '(?i)^NVIDIA(_|$)' })
+          Write-Host "Imported $($importedNames.Count) repository Actions variable(s) into Machine/User/Process scopes and subsequent workflow steps."
+          Write-Host "Imported NVIDIA variable name(s): $(if ($nvidiaNames.Count) { $nvidiaNames -join ', ' } else { '(none found)' })"
+          Write-Host "Skipped $skipped reserved or invalid variable name(s). Values were not written to the log."
+          @(
+            '## Repository Actions variables'
+            ''
+            "- Imported: $($importedNames.Count)"
+            "- NVIDIA variable names: $(if ($nvidiaNames.Count) { $nvidiaNames -join ', ' } else { '(none found)' })"
+            '- Exported to Windows Machine/User/Process scopes and subsequent workflow steps.'
+            "- Skipped reserved or invalid names: $skipped"
+            '- Values were not written to workflow logs.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Validate secrets and record the desktop deadline
         shell: powershell
         run: |
@@ -148,9 +297,46 @@ jobs:
               # vault. This makes it available to gh.exe in the later RDP logon.
               Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
-              $env:GH_PAT | & $gh.Source auth login --hostname github.com --git-protocol https --with-token --insecure-storage
-              if ($LASTEXITCODE -ne 0) {
-                throw "gh auth login --with-token --insecure-storage failed (exit code $LASTEXITCODE)."
+              # Send the PAT directly to stdin; do not pass it through a PowerShell pipeline.
+              Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+              Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
+
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = $gh.Source
+              $psi.Arguments = 'auth login --hostname github.com --git-protocol https --with-token --insecure-storage'
+              $psi.UseShellExecute = $false
+              $psi.CreateNoWindow = $true
+              $psi.RedirectStandardInput = $true
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+
+              $process = [System.Diagnostics.Process]::Start($psi)
+              if ($null -eq $process) {
+                throw 'Could not start gh auth login.'
+              }
+              try {
+                $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+                $stderrTask = $process.StandardError.ReadToEndAsync()
+                $process.StandardInput.Write($env:GH_PAT.Trim())
+                $process.StandardInput.Close()
+                $process.WaitForExit()
+
+                $stdout = $stdoutTask.Result
+                $err = $stderrTask.Result
+                if ($stdout) {
+                  Write-Host $stdout.TrimEnd()
+                }
+                if ($process.ExitCode -ne 0) {
+                  throw "gh auth login failed with exit code $($process.ExitCode): $err"
+                }
+              } catch {
+                if (-not $process.HasExited) {
+                  try { $process.Kill() } catch { }
+                  $process.WaitForExit()
+                }
+                throw
+              } finally {
+                $process.Dispose()
               }
 
               $hostsFile = Join-Path $ghConfigDir 'hosts.yml'
