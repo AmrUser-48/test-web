@@ -69,15 +69,45 @@ jobs:
           Write-Host "RUNNER_ARCH: $env:RUNNER_ARCH_VALUE"
           Write-Host "IMAGE_OS: $imageOS"
           Write-Host "IMAGE_VERSION: $imageVersion"
+          $cpuSummaryLines = @()
+          try {
+            $processors = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop)
+            if ($processors.Count -eq 0) {
+              Write-Host 'CPU_MODEL: unavailable'
+              $cpuSummaryLines += 'unavailable'
+            } else {
+              Write-Host "CPU_COUNT: $($processors.Count)"
+              foreach ($processor in $processors) {
+                $cpuModel = ([string]$processor.Name).Trim()
+                if ([string]::IsNullOrWhiteSpace($cpuModel)) { $cpuModel = 'unknown' }
+                $cpuManufacturer = ([string]$processor.Manufacturer).Trim()
+                $cpuCores = $processor.NumberOfCores
+                $cpuLogical = $processor.NumberOfLogicalProcessors
+                $cpuMaxMHz = $processor.MaxClockSpeed
+                Write-Host "CPU_MODEL: $cpuModel"
+                Write-Host "CPU_MANUFACTURER: $cpuManufacturer"
+                Write-Host "CPU_CORES: $cpuCores"
+                Write-Host "CPU_LOGICAL_PROCESSORS: $cpuLogical"
+                Write-Host "CPU_MAX_CLOCK_MHZ: $cpuMaxMHz"
+                $cpuSummaryLines += "$cpuModel | manufacturer=$cpuManufacturer | cores=$cpuCores | logical=$cpuLogical | maxMHz=$cpuMaxMHz"
+              }
+            }
+          } catch {
+            Write-Warning "CPU query failed: $($_.Exception.Message)"
+            Write-Host 'CPU_MODEL: unavailable'
+            $cpuSummaryLines += 'unavailable'
+          }
 
-          @(
+          $summaryLines = @(
             "## Location probe $($env:PROBE_NUMBER)"
             ''
             "- Azure location: **$location**"
             "- Runner: $runnerName"
             "- OS / architecture: $($env:RUNNER_OS_VALUE) / $($env:RUNNER_ARCH_VALUE)"
             "- Image: $imageOS / $imageVersion"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          )
+          foreach ($cpuLine in $cpuSummaryLines) { $summaryLines += "- CPU: $cpuLine" }
+          $summaryLines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
           # Keep each VM alive briefly so the 18 independent allocations can overlap.
           Start-Sleep -Seconds 90
