@@ -45,7 +45,8 @@ jobs:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           # Preserve the runner's system DNS. Use normal macOS utun networking
           # so incoming tailnet connections can reach sshd and the VNC listener.
-          args: --accept-dns=false --hostname=mac-runner
+          args: --accept-dns=false
+          hostname: mac-runner
 
       - name: Show Runner Info
         run: |
