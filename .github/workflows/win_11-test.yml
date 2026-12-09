@@ -293,8 +293,6 @@ jobs:
 
               # Store the login in hosts.yml rather than the Windows credential
               # vault. This makes it available to gh.exe in the later RDP logon.
-              Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
-              Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
               # Send the PAT directly to stdin; do not pass it through a PowerShell pipeline.
               Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:\GITHUB_TOKEN -ErrorAction SilentlyContinue
