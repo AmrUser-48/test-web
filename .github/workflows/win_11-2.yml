@@ -165,7 +165,7 @@ jobs:
           # GITHUB_TOKEN has no Variables permission. Use the existing GH_PAT.
           # Classic PATs need repo scope; fine-grained PATs need Variables: read.
           $headers = @{
-            Authorization = "Bearer $($env:GH_PAT)"
+            Authorization = "Bearer $($env:GH_PAT.Trim())"
             Accept = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2026-03-10'
           }
