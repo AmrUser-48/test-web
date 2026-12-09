@@ -63,9 +63,8 @@ jobs:
             Write-Warning "Azure IMDS location check failed: $($_.Exception.Message)"
           }
 
-          $euRegex = '^(westeurope|northeurope|germany|france|sweden|switzerland|uk|norway|austria|poland|denmark|spain|italy|malaga)'
-          $usEastRegex = '^eastus' # eastus + eastus2: best US tier from Ukraine
-          $usCentralRegex = '^(northcentralus|centralus|southcentralus)'
+          $euRegex = '^(austriaeast|belgiumcentral|denmarkeast|francecentral|francesouth|germanynorth|germanywestcentral|italynorth|northeurope|norwayeast|norwaywest|polandcentral|spaincentral|swedencentral|switzerlandnorth|switzerlandwest|uksouth|ukwest|westeurope)$'
+          $usEastRegex = '^(eastus|eastus2)$'
           $close = $false
           $attempt = 1
           if (-not [int]::TryParse("$env:AUTO_ATTEMPT", [ref]$attempt)) { $attempt = 1 }
@@ -74,23 +73,18 @@ jobs:
           if (-not [int]::TryParse("$env:AUTO_MAX_ATTEMPTS", [ref]$maxAttempts)) { $maxAttempts = 20 }
           if ($maxAttempts -lt 1) { $maxAttempts = 1 }
           if ([string]::IsNullOrWhiteSpace($loc)) {
-            # Never block the desktop on a failed probe: continue and let the
-            # user judge by real latency (tailscale ping) from Ukraine.
-            $close = $true
-            $verdict = 'unknown (IMDS unavailable) - continuing anyway. From Ukraine run: tailscale ping win-runner - cancel manually if >100 ms.'
-            Write-Warning 'Could not determine Azure location; continuing setup.'
+            $close = $false
+            $verdict = 'unknown (IMDS unavailable) - rejecting this runner and retrying with a fresh VM if attempts remain.'
+            Write-Warning 'Could not determine Azure location; rejecting this runner.'
           } elseif ($loc -match $euRegex) {
             $close = $true
-            $verdict = 'Europe - close enough to Ukraine, continuing desktop setup.'
+            $verdict = 'Europe - accepted; continuing desktop setup.'
           } elseif ($loc -match $usEastRegex) {
             $close = $true
-            $verdict = 'US East (eastus/eastus2) - best available tier in the standard Windows pool for Ukraine, accepting immediately.'
-          } elseif (($attempt -ge $maxAttempts) -and ($loc -match $usCentralRegex)) {
-            $close = $true
-            $verdict = "US Central tier on last attempt ($attempt of $maxAttempts) - accepting rather than ending with no desktop."
+            $verdict = 'US East (eastus/eastus2) - accepted; continuing desktop setup.'
           } else {
             $close = $false
-            $verdict = 'outside accepted regions - too far from Ukraine, ending here to save Free-plan minutes.'
+            $verdict = "Region '$loc' is outside the accepted Europe/eastus/eastus2 set; rejecting this runner."
           }
 
           if (-not $close) {
@@ -132,7 +126,7 @@ jobs:
             '## Runner location check'
             ''
             "- Azure location: $loc"
-            "- Attempt: $attempt of $maxAttempts (auto-rerun while outside accepted regions)"
+            "- Attempt: $attempt of $maxAttempts (retrying until Europe/eastus/eastus2 is allocated)"
             "- Verdict: $verdict"
             '- Check real latency from Ukraine with: tailscale ping win-runner'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
