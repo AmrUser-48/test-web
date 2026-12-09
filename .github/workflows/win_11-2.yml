@@ -162,14 +162,13 @@ jobs:
             throw 'GITHUB_ENV is unavailable; cannot export variables to later workflow steps.'
           }
 
-          # GITHUB_TOKEN has no Variables permission. Use the existing GH_PAT.
-          # Classic PATs need repo scope; fine-grained PATs need Variables: read.
+          # Read every repository Actions variable using the existing GH_PAT.
+          # Classic PAT: repo scope. Fine-grained PAT: Variables (read).
           $headers = @{
             Authorization = "Bearer $($env:GH_PAT.Trim())"
             Accept = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2026-03-10'
           }
-
           $apiBase = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/variables"
           $allVariables = New-Object System.Collections.ArrayList
           $page = 1
@@ -179,7 +178,7 @@ jobs:
             try {
               $response = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -UseBasicParsing
             } catch {
-              throw "Could not list repository Actions variables on page $page. GH_PAT must have access to this repository and Variables: read (fine-grained) or repo scope (classic). API error: $($_.Exception.Message)"
+              throw "Could not list repository Actions variables on page $page. Check GH_PAT repository access and Variables: read permission (fine-grained) or repo scope (classic). API error: $($_.Exception.Message)"
             }
             if ($null -eq $response.total_count) {
               throw 'GitHub returned an unexpected response while listing repository Actions variables.'
@@ -200,8 +199,7 @@ jobs:
             throw "GitHub reported $totalCount repository variables but returned $($allVariables.Count)."
           }
 
-          # Never let a repository variable overwrite core Windows or Actions
-          # environment entries. All other valid names are exported unchanged.
+          # Protect Windows and GitHub Actions-owned environment names.
           $protectedNames = @(
             'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
             'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
@@ -214,14 +212,14 @@ jobs:
           )
 
           $envFileContent = New-Object System.Text.StringBuilder
-          $exported = 0
+          $importedNames = New-Object System.Collections.ArrayList
           $skipped = 0
           foreach ($variable in $allVariables) {
             $name = [string]$variable.name
             $value = [string]$variable.value
 
             if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
-              Write-Warning "Skipping repository variable with an invalid Windows environment name: '$name'."
+              Write-Warning "Skipping repository variable with invalid Windows environment name: '$name'."
               $skipped++
               continue
             }
@@ -235,7 +233,7 @@ jobs:
             }
 
             try {
-              # Persist for all accounts and runneradmin, and expose in this step.
+              # Machine/User registry scopes survive later RDP logons.
               [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::Machine)
               [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::User)
               [Environment]::SetEnvironmentVariable($name, $value, [EnvironmentVariableTarget]::Process)
@@ -243,8 +241,7 @@ jobs:
               throw "Could not persist repository variable '$name' to Windows Machine/User/Process scopes: $($_.Exception.Message)"
             }
 
-            # GITHUB_ENV exposes each imported variable to subsequent workflow steps.
-            # Use a unique delimiter for multiline values.
+            # GITHUB_ENV exposes variables to subsequent GitHub Actions steps.
             if ($value.Contains("`r") -or $value.Contains("`n")) {
               $delimiter = 'GHVAR_' + [Guid]::NewGuid().ToString('N')
               while ($value.Contains($delimiter)) {
@@ -256,7 +253,7 @@ jobs:
             } else {
               [void]$envFileContent.Append($name + '=' + $value + "`r`n")
             }
-            $exported++
+            [void]$importedNames.Add($name)
           }
 
           if ($envFileContent.Length -gt 0) {
@@ -267,15 +264,35 @@ jobs:
             )
           }
 
-          Write-Host "Imported $exported repository Actions variable(s) into Windows Machine, User and Process scopes and subsequent workflow steps."
-          Write-Host "Skipped $skipped reserved or invalid variable name(s). Variable values were not written to the log."
+          # Notify running Windows applications (including Explorer/RDP desktop)
+          # that the persistent environment registry values changed.
+          Add-Type -Namespace RunnerEnvironment -Name NativeEnvironmentBroadcast -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+          public static extern System.IntPtr SendMessageTimeout(
+            System.IntPtr hWnd, uint Msg, System.IntPtr wParam, string lParam,
+            uint fuFlags, uint uTimeout, out System.IntPtr lpdwResult
+          );
+          '@
+          $broadcastResult = [IntPtr]::Zero
+          $broadcastStatus = [RunnerEnvironment.NativeEnvironmentBroadcast]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$broadcastResult
+          )
+          if ($broadcastStatus -eq [IntPtr]::Zero) {
+            Write-Warning 'Windows did not acknowledge the environment-change broadcast; registry values were still persisted.'
+          }
+
+          $nvidiaNames = @($importedNames | Where-Object { $_ -match '(?i)^NVIDIA(_|$)' })
+          Write-Host "Imported $($importedNames.Count) repository Actions variable(s) into Machine/User/Process scopes and subsequent workflow steps."
+          Write-Host "Imported NVIDIA variable name(s): $(if ($nvidiaNames.Count) { $nvidiaNames -join ', ' } else { '(none found)' })"
+          Write-Host "Skipped $skipped reserved or invalid variable name(s). Values were not written to the log."
           @(
             '## Repository Actions variables'
             ''
-            "- Imported: $exported"
-            '- Exported to Windows Machine/User environment registry scopes, current process, and subsequent workflow steps.'
+            "- Imported: $($importedNames.Count)"
+            "- NVIDIA variable names: $(if ($nvidiaNames.Count) { $nvidiaNames -join ', ' } else { '(none found)' })"
+            '- Exported to Windows Machine/User/Process scopes and subsequent workflow steps.'
             "- Skipped reserved or invalid names: $skipped"
-            '- Repository Actions variables only; GitHub Secrets are not enumerated or exported.'
+            '- Values were not written to workflow logs.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Validate secrets and record the desktop deadline
