@@ -1,0 +1,83 @@
+name: win_11-location-probe
+# Diagnostic only: allocate 18 independent Windows Server 2025 runners and report Azure region.
+# No desktop setup, Tailscale, rclone, secrets, or repository checkout.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/win_11-location-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: "Location probe ${{ matrix.probe }} / 18"
+    runs-on: windows-2025
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        probe: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+
+    steps:
+      - name: Report runner location
+        shell: powershell
+        env:
+          PROBE_NUMBER: ${{ matrix.probe }}
+          RUNNER_NAME_VALUE: ${{ runner.name }}
+          RUNNER_OS_VALUE: ${{ runner.os }}
+          RUNNER_ARCH_VALUE: ${{ runner.arch }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $metadataUri = 'http://169.254.169.254/metadata/instance/compute/location?api-version=2021-01-01&format=text'
+          $location = ''
+          $curlExitCode = 127
+          $metadataOutput = $null
+          $curlCommand = Get-Command curl.exe -ErrorAction SilentlyContinue
+
+          if ($curlCommand) {
+            $metadataOutput = & $curlCommand.Source --silent --show-error --noproxy '*' --max-time 8 -H 'Metadata:true' $metadataUri 2>&1
+            $curlExitCode = $LASTEXITCODE
+            if ($curlExitCode -eq 0 -and $metadataOutput) {
+              $location = (($metadataOutput | Out-String).Trim()).ToLowerInvariant()
+            }
+          } else {
+            Write-Warning 'curl.exe was not found on this runner.'
+          }
+
+          if ([string]::IsNullOrWhiteSpace($location)) {
+            $location = 'unknown'
+            Write-Warning "Azure IMDS location unavailable (curl exit code $curlExitCode)."
+            if ($metadataOutput) {
+              Write-Warning (($metadataOutput | Out-String).Trim())
+            }
+          }
+
+          $imageOS = if ($env:ImageOS) { $env:ImageOS } else { '(not exposed)' }
+          $imageVersion = if ($env:ImageVersion) { $env:ImageVersion } else { '(not exposed)' }
+          $runnerName = if ($env:RUNNER_NAME_VALUE) { $env:RUNNER_NAME_VALUE } else { $env:GITHUB_RUNNER_NAME }
+
+          Write-Host "PROBE: $env:PROBE_NUMBER / 18"
+          Write-Host "AZURE_LOCATION: $location"
+          Write-Host "RUNNER_NAME: $runnerName"
+          Write-Host "RUNNER_OS: $env:RUNNER_OS_VALUE"
+          Write-Host "RUNNER_ARCH: $env:RUNNER_ARCH_VALUE"
+          Write-Host "IMAGE_OS: $imageOS"
+          Write-Host "IMAGE_VERSION: $imageVersion"
+
+          @(
+            "## Location probe $($env:PROBE_NUMBER)"
+            ''
+            "- Azure location: **$location**"
+            "- Runner: $runnerName"
+            "- OS / architecture: $($env:RUNNER_OS_VALUE) / $($env:RUNNER_ARCH_VALUE)"
+            "- Image: $imageOS / $imageVersion"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          # Keep each VM alive briefly so the 18 independent allocations can overlap.
+          Start-Sleep -Seconds 90
