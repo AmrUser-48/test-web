@@ -102,11 +102,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.vnc"
-          cat > "$HOME/.vnc/kasmvnc.yaml" <<'YAML'
+          cat > "$HOME/.vnc/kasmvnc.yaml" <<YAML
           network:
             interface: 0.0.0.0
+            websocket_port: 5901
             use_ipv4: true
             use_ipv6: false
+            udp:
+              public_ip: ${TAILSCALE_IP}
             ssl:
               require_ssl: true
           desktop:
