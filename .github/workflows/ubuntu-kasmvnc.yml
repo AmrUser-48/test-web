@@ -1,0 +1,166 @@
+name: Temporary Ubuntu desktop (KasmVNC over Tailscale)
+
+# Native KasmVNC on an Ubuntu runner - no Docker.
+# KasmVNC is browser-only (it does not work with legacy VNC viewers).
+# The desktop is reachable only on the runner's private Tailscale IP.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'How long to keep the desktop available (1-360)'
+        required: true
+        default: '360'
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: temporary-ubuntu-kasmvnc
+  cancel-in-progress: true
+
+jobs:
+  ubuntu-desktop:
+    name: Start Ubuntu 24.04 desktop (KasmVNC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      # Pinned release. Update KASM_VERSION, KASM_DEB and KASM_SHA256 together.
+      KASM_VERSION: '1.5.2'
+      KASM_DEB: 'kasmvncserver_ubuntu_noble_1.5.2_amd64.deb'
+      KASM_SHA256: '89a5d1fbe9e032b122202be158a2b25f15c97e0a5b8dcf92a5e6835c7b7b2acd'
+      DISPLAY_NUMBER: ':1'
+
+    steps:
+      - name: Validate secrets and record the session deadline
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAILSCALE_AUTHKEY}" ]]; then
+            echo 'Set repository secret TAILSCALE_AUTHKEY.' >&2
+            exit 1
+          fi
+          if [[ ${#VNC_PASSWORD} -lt 8 ]]; then
+            echo 'Set repository secret VNC_PASSWORD (at least 8 characters).' >&2
+            exit 1
+          fi
+          if [[ "${VNC_PASSWORD}" == *[[:space:]]* || "${VNC_PASSWORD}" == *'"'* || "${VNC_PASSWORD}" == *'\'* ]]; then
+            echo 'VNC_PASSWORD cannot contain spaces, quotes or backslashes (it is piped to kasmvncpasswd).' >&2
+            exit 1
+          fi
+          echo "::add-mask::$VNC_PASSWORD"
+          minutes='${{ inputs.minutes }}'
+          if [[ ! "$minutes" =~ ^[0-9]+$ ]] || (( minutes < 1 || minutes > 360 )); then
+            echo 'minutes must be an integer between 1 and 360.' >&2
+            exit 1
+          fi
+          echo "JOB_START_UNIX=$(date +%s)" >> "$GITHUB_ENV"
+          echo "SESSION_MINUTES=$minutes" >> "$GITHUB_ENV"
+
+      - name: Connect runner to private Tailscale network
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: github-kasmvnc-${{ github.run_id }}
+
+      - name: Record the runner's Tailscale IPv4 address
+        run: |
+          set -euo pipefail
+          ip="$(tailscale ip -4 | head -n 1)"
+          if [[ -z "$ip" ]]; then
+            echo 'Tailscale did not return an IPv4 address.' >&2
+            exit 1
+          fi
+          echo "TAILSCALE_IP=$ip" >> "$GITHUB_ENV"
+          echo "Runner tailnet address: $ip"
+
+      - name: Install Xfce and KasmVNC from its native .deb (no Docker)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl xfce4 xfce4-goodies dbus-x11 xauth
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 3 -o "$KASM_DEB" \
+            "https://github.com/kasmtech/KasmVNC/releases/download/v${KASM_VERSION}/${KASM_DEB}"
+          echo "${KASM_SHA256}  ${KASM_DEB}" | sha256sum --check --strict
+          sudo apt-get install -y "./${KASM_DEB}"
+          # The snakeoil TLS key is group-readable by ssl-cert only.
+          sudo usermod -aG ssl-cert "$USER"
+          echo "Installed KasmVNC ${KASM_VERSION} (native package)."
+          command -v vncserver
+          command -v kasmvncpasswd
+
+      - name: Configure KasmVNC user, bind address and resolution
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.vnc"
+          cat > "$HOME/.vnc/kasmvnc.yaml" <<'YAML'
+          network:
+            interface: 0.0.0.0
+            use_ipv4: true
+            use_ipv6: false
+            ssl:
+              require_ssl: true
+          desktop:
+            resolution:
+              width: 1280
+              height: 720
+          allow_resize: true
+          YAML
+          # kasmvncpasswd reads two passwords from stdin; no interactive prompt.
+          printf '%s\n%s\n' "$VNC_PASSWORD" "$VNC_PASSWORD" | kasmvncpasswd -u "$USER" -rw
+          echo "Created KasmVNC user '$USER' with read/write permission."
+
+      - name: Start the KasmVNC desktop session
+        run: |
+          set -euo pipefail
+          # sg starts a fresh session so the new ssl-cert group membership applies.
+          sg ssl-cert -c "vncserver -select-de xfce -geometry 1280x720 ${DISPLAY_NUMBER}"
+          listener=''
+          for _ in $(seq 1 30); do
+            if ss -ltn | grep -q ':5901 '; then
+              listener='yes'
+              break
+            fi
+            sleep 1
+          done
+          if [[ -z "$listener" ]]; then
+            echo 'KasmVNC did not start listening on TCP 5901.' >&2
+            tail -n 80 "$HOME"/.vnc/*.log || true
+            exit 1
+          fi
+          ss -ltn | grep ':5901 '
+
+          {
+            echo '## KasmVNC desktop is ready'
+            echo ''
+            echo "- Open: https://${TAILSCALE_IP}:5901"
+            echo "- Username: ${USER}"
+            echo "- Password: the full VNC_PASSWORD repository secret."
+            echo '- Accept the self-signed TLS certificate warning in your browser.'
+            echo '- Use a Chromium-based browser for clipboard and text/image copy-paste.'
+            echo '- KasmVNC has no RDP-style drive redirection; move files with scp/sftp over Tailscale.'
+            echo "- Available for ${SESSION_MINUTES} minutes; cancel the run to stop early."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the desktop available for the requested window
+        run: |
+          set -euo pipefail
+          deadline=$(( JOB_START_UNIX + SESSION_MINUTES * 60 ))
+          while (( $(date +%s) < deadline )); do
+            remaining=$(( deadline - $(date +%s) ))
+            sleep $(( remaining > 60 ? 60 : remaining ))
+          done
+
+      - name: Stop the KasmVNC session
+        if: always()
+        run: |
+          vncserver -kill "${DISPLAY_NUMBER}" || true

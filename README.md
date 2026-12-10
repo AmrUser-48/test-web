@@ -28,6 +28,15 @@ The workflow runs Chromium at ChatGPT and exposes a native VNC connection only o
 
 The VNC port is not exposed to the public internet; it is bound only to the runner's private Tailscale address. A direct peer-to-peer route depends on NAT and firewall conditions, so Tailscale may fall back to a relay. Cancel the Actions run to stop the session early.
 
+## Temporary Ubuntu desktop (KasmVNC over Tailscale)
+
+[Temporary Ubuntu desktop (KasmVNC over Tailscale)](.github/workflows/ubuntu-kasmvnc.yml) installs KasmVNC natively on `ubuntu-24.04` (no Docker) with Xfce and exposes it only on the runner's private Tailscale IP.
+
+1. Use the same `TAILSCALE_AUTHKEY` and `VNC_PASSWORD` secrets as the other remote-desktop workflows.
+2. Run the workflow and open the `https://100.x.y.z:5901` URL from its summary in a **Chromium-based browser** (KasmVNC is browser-only; TigerVNC Viewer will not work).
+3. Log in with username `runner` and the `VNC_PASSWORD` secret, and accept the self-signed certificate warning. Text/image clipboard sync works; for files use scp/sftp over Tailscale.
+4. The default session is the maximum 360 minutes (6 hours); the `minutes` input allows 1–360. Cancel the run to stop early.
+
 ## Local preview
 
 ```sh
