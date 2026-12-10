@@ -113,7 +113,7 @@ jobs:
             resolution:
               width: 1280
               height: 720
-          allow_resize: true
+            allow_resize: true
           YAML
           # kasmvncpasswd reads two passwords from stdin; no interactive prompt.
           printf '%s\n%s\n' "$VNC_PASSWORD" "$VNC_PASSWORD" | kasmvncpasswd -u "$USER" -rw
