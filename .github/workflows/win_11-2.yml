@@ -218,6 +218,7 @@ jobs:
 
           $envFileContent = New-Object System.Text.StringBuilder
           $importedNames = New-Object System.Collections.ArrayList
+          $maskedNames = New-Object System.Collections.ArrayList
           $skipped = 0
           foreach ($variable in $allVariables) {
             $name = [string]$variable.name
@@ -235,6 +236,20 @@ jobs:
             }
             if ($value.IndexOf([char]0) -ge 0) {
               throw "Repository variable '$name' contains a null character and cannot be used as a Windows environment variable."
+            }
+
+            # GitHub renders every later step's `env:` block in the web UI and
+            # only masks registered secrets. Repository *variables* such as
+            # NVIDIA_API_KEY are not masked, so their values would be printed
+            # in plain text in every subsequent step. Register a mask for
+            # credential-like values before exporting them.
+            if ($name -match '(?i)(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|access[_-]?key|auth|^NVIDIA_)') {
+              foreach ($maskLine in ($value -split '\r?\n')) {
+                if (-not [string]::IsNullOrEmpty($maskLine)) {
+                  Write-Output "::add-mask::$maskLine"
+                }
+              }
+              [void]$maskedNames.Add($name)
             }
 
             try {
@@ -290,6 +305,7 @@ jobs:
           Write-Host "Imported $($importedNames.Count) repository Actions variable(s) into Machine/User/Process scopes and subsequent workflow steps."
           Write-Host "Imported NVIDIA variable name(s): $(if ($nvidiaNames.Count) { $nvidiaNames -join ', ' } else { '(none found)' })"
           Write-Host "Skipped $skipped reserved or invalid variable name(s). Values were not written to the log."
+          Write-Host "Masked credential-like variable value(s): $(if ($maskedNames.Count) { $maskedNames -join ', ' } else { '(none)' })."
           @(
             '## Repository Actions variables'
             ''
@@ -298,6 +314,7 @@ jobs:
             '- Exported to Windows Machine/User/Process scopes and subsequent workflow steps.'
             "- Skipped reserved or invalid names: $skipped"
             '- Values were not written to workflow logs.'
+            "- Credential-like values masked with ::add-mask:: $(if ($maskedNames.Count) { '(' + ($maskedNames -join ', ') + ')' } else { '(none)' })."
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Validate secrets and record the desktop deadline
